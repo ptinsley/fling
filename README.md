@@ -55,11 +55,21 @@ Lines can still be lost in two cases a polling tailer cannot see:
 
 ## Shutdown
 
-On SIGTERM or SIGINT, fling ships what is already written before exiting: every tailed file,
-including rotated files still draining, is read to its end; records still assembling are
-flushed, flagged `multiline_truncated`; each output drains its queue; and the Pub/Sub client
-sends its last batch. fling then exits 0. If that takes longer than `--shutdown-timeout`, it
-logs what was abandoned and exits 1. A second signal exits immediately.
+On SIGTERM or SIGINT, fling ships what was written before the signal and then exits: every
+tailed file, including rotated files still draining, is read up to where it stood when the
+signal arrived; records still assembling are flushed, flagged `multiline_truncated`; each
+output drains its queue; and the Pub/Sub client sends its last batch. fling then exits 0.
+
+It exits 1 instead, logging what was lost, if:
+
+- **inputs are still reading** when `--shutdown-timeout` minus a short output grace period
+  (a quarter of the timeout, at most 2 s) runs out. They are aborted, and the outputs still
+  get the grace period to flush what is already queued;
+- **outputs have not flushed** by `--shutdown-timeout`. During a Pub/Sub outage publishing
+  retries indefinitely, so a shutdown then always runs to the timeout;
+- **a publish failed** during the drain, for example because the topic was deleted.
+
+A second signal exits immediately.
 
 Lines written while fling is not running are not shipped: a tail-mode input
 (`read_from_beginning: false`) starts at the end of the file.
