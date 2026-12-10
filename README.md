@@ -263,6 +263,10 @@ what lands in that file varies by application.
   `log.flags` key, so the document never carries the same field twice.
 - **Wide globs are unbounded.** Memory is roughly `max_bytes` × number of tailed files. That
   is fine for a specific file, but putting `multiline` on an open-ended glob has no ceiling.
+- **Keep `timeout_ms` above the 250 ms poll interval.** fling reads each file every 250 ms
+  when it is idle, so a continuation line written just after a record's first line can arrive
+  up to 250 ms later. A `timeout_ms` below that can flush the record before its continuation
+  is read, splitting it in two. 500 ms or more is safe.
 
 #### Ruby / Java stack traces on a plain-text app log
 
@@ -293,6 +297,16 @@ what lands in that file varies by application.
 | `project` | string | Google Cloud project ID |
 | `topic` | string | Pub/Sub topic name |
 | `auth_file` | string | Path to service account JSON key (omit for default credentials) |
+
+Events are published in batches, several in flight at once, so they can reach the topic out
+of file order. Subscribers without message ordering never had an order guarantee anyway; order
+by `@timestamp` downstream. A multi-line record always travels as one message, so its lines
+stay together and in order.
+
+If Pub/Sub is slow or unreachable, publishing retries until it succeeds. Once 1000 messages
+or 64 MB are waiting, fling stops reading new lines until they drain, so a backlog waits in
+the log file instead of in memory. Events Pub/Sub rejects outright (for example, a missing
+topic or a permission error) are logged and dropped.
 
 ### Environment Variables
 
