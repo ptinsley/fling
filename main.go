@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -264,15 +265,20 @@ type lifecycle struct {
 	ctx     context.Context
 	inputs  sync.WaitGroup
 	outputs sync.WaitGroup
+
+	// publishFailures counts publishes that failed for good, across every
+	// Pub/Sub output, for the life of the process.
+	publishFailures atomic.Int64
 }
 
 // shutdown ships what is already written and exits the workers in order: every
 // input delivers its files to EOF and flushes assembling records, then each
 // output drains its channel and flushes its client. It reports whether that all
-// finished within timeout.
+// finished within timeout with nothing lost along the way.
 func (l *lifecycle) shutdown(outputChannels map[string]interface{}, timeout time.Duration) bool {
 	log.WithFields(log.Fields{"timeout": timeout}).Info("Shutting down: shipping what is already written")
 	deadline := time.After(timeout)
+	failuresBefore := l.publishFailures.Load()
 
 	if !waitOrDeadline(&l.inputs, deadline) {
 		// Inputs may still send, so the output channels cannot be closed.
@@ -289,6 +295,18 @@ func (l *lifecycle) shutdown(outputChannels map[string]interface{}, timeout time
 
 	if !waitOrDeadline(&l.outputs, deadline) {
 		log.WithFields(log.Fields{"timeout": timeout}).Error("Outputs did not flush before the shutdown timeout; queued events are lost")
+
+		return false
+	}
+
+	// Every output has finished, so every publish has settled and the count is
+	// final. Failures from before the signal were logged as they happened.
+	total := l.publishFailures.Load()
+	if failed := total - failuresBefore; failed > 0 {
+		log.WithFields(log.Fields{
+			"failed_publishes":       failed,
+			"failed_publishes_total": total,
+		}).Error("Publishes failed during shutdown; those events are lost")
 
 		return false
 	}
@@ -526,14 +544,16 @@ func handleOutPubSubs(outputs []FlingOutPubSub, life *lifecycle) map[string]inte
 		life.outputs.Add(1)
 		go func(output FlingOutPubSub, channel chan FlingEvent) {
 			defer life.outputs.Done()
-			pubSubOutWorker(output.Project, output.Topic, output.AuthFile, channel)
+			pubSubOutWorker(output.Project, output.Topic, output.AuthFile, channel, &life.publishFailures)
 		}(output, channels[output.Name].(chan FlingEvent))
 	}
 
 	return channels
 }
 
-func pubSubOutWorker(project string, topicName string, authfile string, channel chan FlingEvent) {
+// pubSubOutWorker - publishes every event from channel until it is closed,
+// counting each publish that fails for good in failures.
+func pubSubOutWorker(project string, topicName string, authfile string, channel chan FlingEvent, failures *atomic.Int64) {
 	ctx := context.Background()
 
 	if project == "" {
@@ -557,11 +577,11 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 
 	publisher := newPublisher(pubSubClient, topicName)
 
-	results := make(chan *pubsub.PublishResult, pubSubMaxOutstandingMessages)
+	results := make(chan publishResult, pubSubMaxOutstandingMessages)
 	resultsDone := make(chan struct{})
 	go func() {
 		defer close(resultsDone)
-		logPublishResults(ctx, results)
+		logPublishResults(ctx, results, failures)
 	}()
 
 	// Runs once the channel is closed on shutdown: Stop sends whatever is
@@ -652,13 +672,21 @@ func newPublisher(client *pubsub.Client, topicName string) *pubsub.Publisher {
 	return publisher
 }
 
+// publishResult - what logPublishResults needs of a *pubsub.PublishResult, so a
+// test can hand it settled results without a server.
+type publishResult interface {
+	Get(ctx context.Context) (serverID string, err error)
+}
+
 // logPublishResults - report each publish as it settles. The client retries
 // retryable errors until they succeed, so an error here is a non-retryable one
-// (PermissionDenied, NotFound, ...) and the event is lost.
-func logPublishResults(ctx context.Context, results <-chan *pubsub.PublishResult) {
+// (PermissionDenied, NotFound, ...) and the event is lost. Each one is counted in
+// failures, so shutdown can report whether it lost events.
+func logPublishResults(ctx context.Context, results <-chan publishResult, failures *atomic.Int64) {
 	for result := range results {
 		id, err := result.Get(ctx)
 		if err != nil {
+			failures.Add(1)
 			log.WithFields(log.Fields{
 				"error": err,
 			}).Error("Failed to publish message")

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -1390,5 +1391,100 @@ func TestGracefulShutdown(t *testing.T) {
 	if !hasLogFlag(records[0], multilineTruncatedFlag) {
 		t.Errorf("record flushed by shutdown is missing log.flags %q; it was cut short, not completed",
 			multilineTruncatedFlag)
+	}
+}
+
+// Log messages the shutdown tests below match on.
+const (
+	publishFailuresLog       = "Publishes failed during shutdown"
+	outputsMissedDeadlineLog = "Outputs did not flush before the shutdown timeout"
+)
+
+// TestShutdownReportsFailedPublishes deletes the topic out from under fling and
+// then sends SIGTERM with a multi-line record still assembling. Only the
+// shutdown flush can emit that record, so its publish is certain to happen during
+// the drain, and NotFound is not retryable, so it fails at once. A supervisor
+// must be able to tell that shutdown lost events: fling has to exit non-zero and
+// say how many publishes failed.
+func TestShutdownReportsFailedPublishes(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "shutdown-failed"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+	defer stopReceiving()
+
+	logPath := filepath.Join(dir, "multi.log")
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not create %s: %v", logPath, err)
+	}
+	configPath := filepath.Join(dir, "config.json")
+	config := fmt.Sprintf(`{
+  "input": {
+    "files": [
+      {
+        "path": %q, "read_from_beginning": true, "outputs": ["test-output"],
+        "multiline": {"start_pattern": "^START", "mode": "halt_before", "timeout_ms": %d},
+        "injections": [{"field": "generator", "value": %q}]
+      }
+    ]
+  },
+  "output": {
+    "pubsub": [{"name": "test-output", "project": %q, "topic": %q, "auth_file": ""}]
+  }
+}`, logPath, shutdownMultilineTimeoutMS, generator, integrationProject, integrationTopic)
+	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
+		t.Fatalf("could not write config: %v", err)
+	}
+
+	fling := startFlingProcess(t, bin, configPath, host)
+	if !waitFor(tailReadyTimeout, func() bool { return strings.Contains(fling.out.String(), logPath) }) {
+		t.Fatalf("fling never reported tailing %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(fling.out.String(), 40))
+	}
+
+	// The second start line completes the first record, so it ships now and
+	// proves the publish path works; the second record is left assembling.
+	appendLines(t, logPath, "START shipped before the topic went away", "START left assembling")
+	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] > 0 }) {
+		t.Fatalf("first record never arrived within %s\nfling output (tail):\n%s",
+			messageWaitTimeout, lastLines(fling.out.String(), 40))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), messageWaitTimeout)
+	defer cancel()
+	admin, err := pubsub.NewClient(ctx, integrationProject)
+	if err != nil {
+		t.Fatalf("could not create admin client: %v", err)
+	}
+	defer admin.Close()
+	topicName := fmt.Sprintf("projects/%s/topics/%s", integrationProject, integrationTopic)
+	if err := admin.TopicAdminClient.DeleteTopic(ctx, &pubsubpb.DeleteTopicRequest{Topic: topicName}); err != nil {
+		t.Fatalf("could not delete topic %q: %v", topicName, err)
+	}
+
+	if err := fling.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("could not signal fling: %v", err)
+	}
+	exited, exitErr := fling.waitExit(shutdownExitTimeout)
+	if !exited {
+		t.Fatalf("fling had not exited %s after SIGTERM; a non-retryable failure must not be retried\n"+
+			"fling output (tail):\n%s", shutdownExitTimeout, lastLines(fling.out.String(), 20))
+	}
+
+	output := fling.out.String()
+	var exitStatus *exec.ExitError
+	if !errors.As(exitErr, &exitStatus) || exitStatus.ExitCode() != 1 {
+		t.Errorf("fling exited with %v after a publish failed during shutdown, want exit status 1\n"+
+			"fling output (tail):\n%s", exitErr, lastLines(output, 20))
+	}
+	if !strings.Contains(output, publishFailuresLog) || !strings.Contains(output, `"failed_publishes":1`) {
+		t.Errorf("fling did not log %q with failed_publishes 1\nfling output (tail):\n%s",
+			publishFailuresLog, lastLines(output, 20))
+	}
+	if strings.Contains(output, outputsMissedDeadlineLog) {
+		t.Errorf("outputs missed the shutdown deadline: NotFound was retried instead of failing at once\n"+
+			"fling output (tail):\n%s", lastLines(output, 20))
 	}
 }

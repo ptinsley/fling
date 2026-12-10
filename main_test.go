@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1376,6 +1377,84 @@ func TestSourceAggregatorsNilIsANoOp(t *testing.T) {
 	aggregators.idleFlush(time.Now(), FlingInFile{}, nil)
 	aggregators.retire(3, FlingInFile{}, nil)
 	aggregators.retireAll(FlingInFile{}, nil)
+}
+
+// --- Publish failures and shutdown -----------------------------------------
+
+// settledResult - a publish that has already succeeded or failed
+type settledResult struct {
+	id  string
+	err error
+}
+
+func (r settledResult) Get(context.Context) (string, error) { return r.id, r.err }
+
+func TestLogPublishResultsCountsFailures(t *testing.T) {
+	captureLogs(t)
+
+	results := make(chan publishResult, 4)
+	results <- settledResult{id: "1"}
+	results <- settledResult{err: status.Error(codes.NotFound, "topic not found")}
+	results <- settledResult{id: "2"}
+	results <- settledResult{err: status.Error(codes.PermissionDenied, "denied")}
+	close(results)
+
+	var failures atomic.Int64
+	logPublishResults(context.Background(), results, &failures)
+
+	if n := failures.Load(); n != 2 {
+		t.Errorf("counted %d failed publishes, want 2", n)
+	}
+}
+
+// startFakeOutput registers an output with life that drains its channel until
+// shutdown closes it, then records failed publishes as a Pub/Sub output's final
+// flush would.
+func startFakeOutput(life *lifecycle, failAtFlush int64) chan FlingEvent {
+	channel := make(chan FlingEvent, 1)
+	life.outputs.Add(1)
+	go func() {
+		defer life.outputs.Done()
+		for range channel {
+		}
+		life.publishFailures.Add(failAtFlush)
+	}()
+
+	return channel
+}
+
+func TestShutdownReportsPublishFailuresDuringTheDrain(t *testing.T) {
+	cases := []struct {
+		name          string
+		failedBefore  int64
+		failedAtFlush int64
+		want          bool
+	}{
+		{"nothing failed", 0, 0, true},
+		{"a publish failed during the drain", 0, 1, false},
+		{"only publishes before the signal failed", 3, 0, true},
+		{"failures both before and during", 3, 2, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+
+			life := &lifecycle{ctx: context.Background()}
+			life.publishFailures.Add(tc.failedBefore)
+			channels := map[string]interface{}{"out": startFakeOutput(life, tc.failedAtFlush)}
+
+			if got := life.shutdown(channels, 5*time.Second); got != tc.want {
+				t.Errorf("shutdown reported %t, want %t\nlogs:\n%s", got, tc.want, logs)
+			}
+			if tc.failedAtFlush > 0 {
+				want := fmt.Sprintf(`"failed_publishes":%d`, tc.failedAtFlush)
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("shutdown did not log %s\nlogs:\n%s", want, logs)
+				}
+			}
+		})
+	}
 }
 
 // --- Pub/Sub publish settings ----------------------------------------------
