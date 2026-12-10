@@ -612,3 +612,68 @@ func TestTailerReadoptsAFileMovedAwayAndBack(t *testing.T) {
 		t.Errorf("b came from Source %d, want the original 0", got.Source)
 	}
 }
+
+// expectRun receives one line and checks it is n copies of c, reporting lengths
+// rather than megabytes of text on failure.
+func expectRun(t *testing.T, tl *tailer, c byte, n int) {
+	t.Helper()
+
+	got := receiveLines(t, tl, 1)[0].Text
+	if len(got) != n || strings.Trim(got, string(c)) != "" {
+		t.Fatalf("got a %d-byte line (%.20q...), want %d bytes of %q", len(got), got, n, c)
+	}
+}
+
+// Bytes without a newline are not held without limit: past tailMaxLine they
+// are delivered as a line of that length, and the rest carries on.
+func TestTailerCapsALineWithNoNewline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	tl := startTestTailer(t, path, true)
+
+	appendFile(t, path, strings.Repeat("x", tailMaxLine+tailMaxLine/2)+"\n")
+	expectRun(t, tl, 'x', tailMaxLine)
+	expectRun(t, tl, 'x', tailMaxLine/2)
+
+	// Unterminated: the capped piece ships now, the remainder waits for its
+	// newline like any partial line.
+	appendFile(t, path, strings.Repeat("y", tailMaxLine+5))
+	expectRun(t, tl, 'y', tailMaxLine)
+	appendFile(t, path, "\n")
+	expectLines(t, tl, "yyyyy")
+
+	// A line of exactly the cap is one line, not the cap and an empty line.
+	appendFile(t, path, strings.Repeat("z", tailMaxLine)+"\nafter\n")
+	expectRun(t, tl, 'z', tailMaxLine)
+	expectLines(t, tl, "after")
+}
+
+// A read error is not EOF: until reads succeed again the file may hold lines
+// that have not been read, so Finish must not treat it as done. A directory
+// opens but fails every read, which provokes this portably.
+func TestTailerFinishDoesNotTreatAReadErrorAsEOF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	if err := os.Mkdir(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	logs := recordLogs(t, path)
+	tl := startTestTailer(t, path, true)
+	logs.waitFor(t, "Error reading tailed file", 1)
+
+	tl.Finish()
+	select {
+	case line, ok := <-tl.Lines:
+		if !ok {
+			t.Fatal("Finish completed while the file was failing to read")
+		}
+		t.Fatalf("got unexpected line %+v", line)
+	case <-time.After(10 * testPollInterval):
+	}
+
+	// Logged when the error started, not on every retry.
+	if n := logs.count("Error reading tailed file"); n != 1 {
+		t.Errorf("read error logged %d times, want once", n)
+	}
+}

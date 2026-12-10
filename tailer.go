@@ -41,6 +41,12 @@ const (
 	// tailReadBatch - the most lines read from one file before moving to the
 	// next, so a busy file cannot starve the others or delay rotation checks.
 	tailReadBatch = 500
+	// tailMaxLine - the longest line delivered. Bytes with no newline in sight
+	// are delivered in pieces of this size rather than held without limit.
+	tailMaxLine = 1 << 20
+	// tailKeepBuffer - a line buffer grown past this by a long line is released
+	// once the line is delivered, rather than kept for the life of the file.
+	tailKeepBuffer = 64 << 10
 )
 
 // tailLine - one delivery from the tailer. Either a complete line, without its
@@ -61,7 +67,26 @@ type followedFile struct {
 	partial []byte
 	// lastRead - when bytes last came from this file; drives the drain window.
 	lastRead time.Time
+	// consumed - the file offset reading has reached: every byte taken out of
+	// reader, partial line included. The handle's own offset runs ahead of it
+	// by whatever reader has buffered.
+	consumed int64
+	// readErr - the outstanding read error, if any. Such a file may hold lines
+	// not yet read, so it is not at EOF.
+	readErr string
 }
+
+// readResult - why read stopped.
+type readResult int
+
+const (
+	// readBatchFull - tailReadBatch lines were sent and there may be more.
+	readBatchFull readResult = iota
+	// readAtEOF - everything written so far has been read.
+	readAtEOF
+	// readFailed - a read failed; what follows is unknown until one succeeds.
+	readFailed
+)
 
 // tailer - follows one path. Lines is unbuffered and is closed only after Stop.
 type tailer struct {
@@ -160,25 +185,29 @@ func (t *tailer) run() {
 			t.openCurrent()
 		}
 
-		allAtEOF := true
+		// idle - no file has more to read right now, so sleep before the next
+		// pass. allAtEOF - and none of them is failing to read either.
+		idle, allAtEOF := true, true
 
 		if t.current != nil {
-			atEOF, ok := t.read(t.current)
+			res, ok := t.read(t.current)
 			if !ok {
 				return
 			}
-			allAtEOF = allAtEOF && atEOF
+			idle = idle && res != readBatchFull
+			allAtEOF = allAtEOF && res == readAtEOF
 		}
 
 		kept := t.draining[:0]
 		for _, f := range t.draining {
-			atEOF, ok := t.read(f)
+			res, ok := t.read(f)
 			if !ok {
 				return
 			}
-			allAtEOF = allAtEOF && atEOF
+			idle = idle && res != readBatchFull
+			allAtEOF = allAtEOF && res == readAtEOF
 
-			if atEOF && time.Since(f.lastRead) >= t.drainWindow {
+			if res == readAtEOF && time.Since(f.lastRead) >= t.drainWindow {
 				if !t.retire(f) {
 					return
 				}
@@ -189,12 +218,12 @@ func (t *tailer) run() {
 		}
 		t.draining = kept
 
-		if allAtEOF {
-			if t.finishing() {
-				t.flushPartials()
+		if allAtEOF && t.finishing() {
+			t.flushPartials()
 
-				return
-			}
+			return
+		}
+		if idle {
 			if !t.sleep() {
 				return
 			}
@@ -261,8 +290,9 @@ func (t *tailer) open() error {
 		}
 	}
 
+	var offset int64
 	if t.skipExisting {
-		if _, err := file.Seek(0, io.SeekEnd); err != nil {
+		if offset, err = file.Seek(0, io.SeekEnd); err != nil {
 			file.Close()
 
 			return err
@@ -275,6 +305,7 @@ func (t *tailer) open() error {
 		info:     info,
 		reader:   bufio.NewReader(file),
 		lastRead: time.Now(),
+		consumed: offset,
 	}
 	t.nextSource++
 	log.WithFields(log.Fields{"path": t.path}).Info("Following file")
@@ -333,33 +364,90 @@ func (t *tailer) checkCurrent() {
 	f.partial = f.partial[:0]
 }
 
-// read sends up to tailReadBatch complete lines from f. An unterminated tail is
-// held back until its newline arrives, so a line caught mid-write is never split
-// in two. It reports whether f is at EOF, and false for ok once stopped.
-func (t *tailer) read(f *followedFile) (atEOF bool, ok bool) {
-	for sent := 0; sent < tailReadBatch; sent++ {
-		chunk, err := f.reader.ReadBytes('\n')
+// read sends up to tailReadBatch lines from f. An unterminated tail is held
+// back until its newline arrives, so a line caught mid-write is never split in
+// two - unless it outgrows tailMaxLine, when it ships in pieces of that size. It
+// reports why it stopped, and false for ok once stopped.
+func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
+	for sent := 0; sent < tailReadBatch; {
+		// ReadSlice rather than ReadBytes: ReadBytes gathers a whole line before
+		// returning, however long it is.
+		chunk, err := f.reader.ReadSlice('\n')
 		if len(chunk) > 0 {
 			f.lastRead = time.Now()
+			f.consumed += int64(len(chunk))
 			f.partial = append(f.partial, chunk...)
 		}
+		complete := err == nil
 
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
+		for {
+			length := len(f.partial)
+			if complete {
+				length-- // the newline is not part of the line
+			}
+			if length <= tailMaxLine {
+				break
+			}
+			text := string(f.partial[:tailMaxLine])
+			f.partial = f.partial[:copy(f.partial, f.partial[tailMaxLine:])]
+			if cap(f.partial) > tailKeepBuffer {
+				f.partial = bytes.Clone(f.partial)
+			}
+			if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
+				return 0, false
+			}
+			sent++
+		}
+
+		switch {
+		case complete:
+			text := string(f.partial[:len(f.partial)-1])
+			f.resetPartial()
+			if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
+				return 0, false
+			}
+			sent++
+		case errors.Is(err, bufio.ErrBufferFull):
+			// Mid-line with reader's buffer full; the line continues.
+		case errors.Is(err, io.EOF):
+			if f.readErr != "" {
+				f.readErr = ""
+				log.WithFields(log.Fields{"path": t.path}).Info("Reading tailed file again")
+			}
+
+			return readAtEOF, true
+		default:
+			if msg := err.Error(); msg != f.readErr {
+				f.readErr = msg
 				log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Error reading tailed file")
 			}
 
-			return true, true
-		}
-
-		text := string(bytes.TrimRight(f.partial, "\n"))
-		f.partial = f.partial[:0]
-		if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
-			return false, false
+			return readFailed, true
 		}
 	}
 
-	return false, true
+	return readBatchFull, true
+}
+
+// takePartial returns f's unterminated line, if any, and clears it.
+func (f *followedFile) takePartial() (string, bool) {
+	if len(f.partial) == 0 {
+		return "", false
+	}
+	text := string(f.partial)
+	f.resetPartial()
+
+	return text, true
+}
+
+// resetPartial empties the line buffer, letting go of one a long line grew.
+func (f *followedFile) resetPartial() {
+	if cap(f.partial) > tailKeepBuffer {
+		f.partial = nil
+
+		return
+	}
+	f.partial = f.partial[:0]
 }
 
 // retire ends a drained file: its unterminated final line, if any, is sent -
@@ -367,9 +455,7 @@ func (t *tailer) read(f *followedFile) (atEOF bool, ok bool) {
 func (t *tailer) retire(f *followedFile) bool {
 	defer f.file.Close()
 
-	if len(f.partial) > 0 {
-		text := string(f.partial)
-		f.partial = f.partial[:0]
+	if text, ok := f.takePartial(); ok {
 		if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
 			return false
 		}
@@ -389,11 +475,10 @@ func (t *tailer) flushPartials() {
 	}
 
 	for _, f := range files {
-		if len(f.partial) == 0 {
+		text, ok := f.takePartial()
+		if !ok {
 			continue
 		}
-		text := string(f.partial)
-		f.partial = f.partial[:0]
 		if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
 			return
 		}
@@ -422,10 +507,16 @@ func (t *tailer) sleep() bool {
 	timer := time.NewTimer(t.pollInterval)
 	defer timer.Stop()
 
+	// Once finishing, a closed finish channel must not cut every sleep short.
+	finish := t.finish
+	if t.finishing() {
+		finish = nil
+	}
+
 	select {
 	case <-timer.C:
 		return true
-	case <-t.finish:
+	case <-finish:
 		// Read once more straight away rather than waiting out the poll.
 		return true
 	case <-t.stop:
