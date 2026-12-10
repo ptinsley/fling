@@ -1,4 +1,4 @@
-module github.com/ptinsley/fling
+module github.com/ptinsley/fling/v2
 
 go 1.27.5
 

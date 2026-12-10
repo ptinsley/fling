@@ -9,7 +9,7 @@ It was built for environments where applications running in containers cannot or
 Download a binary from [GitHub Releases](https://github.com/ptinsley/fling/releases), or install from source:
 
 ```bash
-go install github.com/ptinsley/fling@latest
+go install github.com/ptinsley/fling/v2@latest
 ```
 
 ## Authentication
