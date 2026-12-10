@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"cloud.google.com/go/pubsub"
+	"cloud.google.com/go/pubsub/v2"
 	"github.com/alecthomas/kingpin/v2"
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/api/option"
@@ -175,6 +175,12 @@ const (
 	// less often than half of itself and a record can wait timeout + floor.
 	minFlushCheckInterval = 50 * time.Millisecond
 	maxFlushCheckInterval = 250 * time.Millisecond
+
+	// Bounds on messages handed to the Pub/Sub client but not yet acknowledged.
+	// Past either, publishing blocks until earlier messages settle. The byte
+	// bound matters for multiline sources, whose records run to max_bytes.
+	pubSubMaxOutstandingMessages = 1000
+	pubSubMaxOutstandingBytes    = 64 << 20
 )
 
 // FlingInjection - fields to add to the log line
@@ -440,25 +446,48 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 		panic("Couldn't authenticate to pubsub")
 	}
 
-	topic := pubSubClient.Topic(topicName)
-	defer topic.Stop()
+	// Batch and publish asynchronously. Waiting on each result capped fling at
+	// one round trip per message - tens a second - so a busy file backed up,
+	// blocked the tailer and shipped late. Flow control blocks rather than the
+	// library's default of ignoring the limit, so a slow or unreachable Pub/Sub
+	// pushes back on the tail instead of growing memory without bound.
+	publisher := pubSubClient.Publisher(topicName)
+	publisher.PublishSettings.FlowControlSettings = pubsub.FlowControlSettings{
+		MaxOutstandingMessages: pubSubMaxOutstandingMessages,
+		MaxOutstandingBytes:    pubSubMaxOutstandingBytes,
+		LimitExceededBehavior:  pubsub.FlowControlBlock,
+	}
+	defer publisher.Stop()
+
+	results := make(chan *pubsub.PublishResult, pubSubMaxOutstandingMessages)
+	go logPublishResults(ctx, results)
 
 	//send hello message to topic to keep track of what clients, versions etc.. are sending in data
 	// Run this in a go routine to avoid a race condition with inputs filling the channel
 	go createPubSubInitMsg(topicName, channel)
 
-	for {
-		event := <-channel
-
+	for event := range channel {
 		message, marshalErr := json.Marshal(event.JSON)
 		if marshalErr != nil {
-			log.Error("Event Marshalling for pub/sub submission failed")
-			return
+			// Skip the event, not the output: returning here used to end
+			// publishing for the life of the process.
+			log.WithFields(log.Fields{
+				"error": marshalErr,
+			}).Error("Event Marshalling for pub/sub submission failed")
+
+			continue
 		}
-		result := topic.Publish(ctx, &pubsub.Message{
+
+		results <- publisher.Publish(ctx, &pubsub.Message{
 			Data: message,
 		})
+	}
+}
 
+// logPublishResults - report each publish as it settles. The client retries
+// retryable errors itself, so an error here is final and the event is lost.
+func logPublishResults(ctx context.Context, results <-chan *pubsub.PublishResult) {
+	for result := range results {
 		id, err := result.Get(ctx)
 		if err != nil {
 			log.WithFields(log.Fields{
@@ -469,7 +498,6 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 				"id": id,
 			}).Debug("Published Message")
 		}
-
 	}
 }
 

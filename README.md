@@ -238,11 +238,12 @@ what lands in that file varies by application.
 #### Known limitations
 
 - **No flush on shutdown.** `main` has no signal handling (see the Todo at the top of
-  `main.go`), so on SIGTERM anything still assembling is lost. The window is bounded by
-  `timeout_ms`, but it overlaps the case you most want captured: a crash record is often
-  mid-assembly exactly when the process is being killed. Keep `timeout_ms` low on sources
-  where this matters. Fixing it properly needs a shutdown path that also drains the output
-  channels, which fling does not have yet.
+  `main.go`), so on SIGTERM anything still assembling is lost, along with events queued for
+  an output - up to 1000 per output channel, plus a batch of up to 10 ms waiting to be sent
+  to Pub/Sub. The assembly window is bounded by `timeout_ms`, but it overlaps the case you
+  most want captured: a crash record is often mid-assembly exactly when the process is being
+  killed. Keep `timeout_ms` low on sources where this matters. Fixing it properly needs a
+  shutdown path that also drains the output channels, which fling does not have yet.
 - **`is_json` with `multiline`** is allowed — the record is assembled first, then parsed as
   JSON, which covers pretty-printed JSON. But an unparseable result is dropped rather than
   degraded, so a mismatched pattern on a JSON source loses the whole record instead of one

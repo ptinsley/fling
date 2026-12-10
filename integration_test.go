@@ -15,7 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"cloud.google.com/go/pubsub"
+	"cloud.google.com/go/pubsub/v2"
+	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
 )
 
 // End-to-end coverage of the real publish path: a compiled fling binary tails
@@ -594,15 +595,19 @@ func startSubscriber(t *testing.T, launcher string) (host string, got *collector
 	}
 	t.Cleanup(func() { client.Close() })
 
-	topic, err := client.CreateTopic(ctx, integrationTopic)
-	if err != nil {
-		t.Fatalf("could not create topic %q: %v", integrationTopic, err)
+	topicName := fmt.Sprintf("projects/%s/topics/%s", integrationProject, integrationTopic)
+	if _, err := client.TopicAdminClient.CreateTopic(ctx, &pubsubpb.Topic{Name: topicName}); err != nil {
+		t.Fatalf("could not create topic %q: %v", topicName, err)
 	}
-	sub, err := client.CreateSubscription(ctx, integrationSub, pubsub.SubscriptionConfig{Topic: topic})
-	if err != nil {
-		t.Fatalf("could not create subscription %q: %v", integrationSub, err)
+	subName := fmt.Sprintf("projects/%s/subscriptions/%s", integrationProject, integrationSub)
+	if _, err := client.SubscriptionAdminClient.CreateSubscription(ctx, &pubsubpb.Subscription{
+		Name:  subName,
+		Topic: topicName,
+	}); err != nil {
+		t.Fatalf("could not create subscription %q: %v", subName, err)
 	}
-	sub.ReceiveSettings.MaxOutstandingMessages = 100
+	sub := client.Subscriber(subName)
+	sub.ReceiveSettings.MaxOutstandingMessages = 1000
 
 	got = &collector{received: make(map[string][]map[string]interface{})}
 	receiveDone := make(chan error, 1)
@@ -894,18 +899,17 @@ func verify(t *testing.T, exp expectation, msgs []map[string]interface{}) {
 // --- Rotation ----------------------------------------------------------------
 
 const (
-	// Rotations to perform. A missed rename used to stall the tail for good, so
-	// one miss fails the test. Each rotation happens while the tailer is blocked
-	// for several poll intervals, so that race is lost every time, not by luck.
+	// Rotations to perform. Each one must be followed for the next head line
+	// to arrive, so one miss fails the test.
 	rotationCount = 2
-	// Lines per generation. The tailer only blocks once fling's per-output
-	// channel (1000 events, see the make(chan FlingEvent, 1000) in main.go) is
-	// full, so a burst at or under that is buffered instantly and the tailer is
-	// back at EOF before the rename. The excess over the buffer is what holds
-	// the tailer blocked, mid-handoff, while the file is renamed: the production
-	// condition of a backlogged file rotating. At tens of publishes a second
-	// against the emulator, 250 extra lines is several seconds of blocking,
-	// against a 250ms poll interval.
+	// Lines per generation, sized past fling's per-output channel (1000
+	// events, see the make(chan FlingEvent, 1000) in main.go) so the tailer is
+	// still handing lines over when the file is renamed. How long it stays
+	// blocked depends on publish speed, which batching made fast, so this no
+	// longer guarantees the rename lands mid-handoff. tailer_test.go's
+	// TestTailerFollowsARenameWhileBlocked pins that case deterministically;
+	// this test is the end-to-end check that every line still ships exactly
+	// once across rotations.
 	rotationBurst = 1250
 	// Lines written to each rotated file after the rename, through a handle
 	// opened before it - a forked writer that has not noticed the rotation yet.
@@ -939,7 +943,7 @@ func TestRotationIntegration(t *testing.T) {
 	if err := os.WriteFile(logPath, nil, 0644); err != nil {
 		t.Fatalf("could not create %s: %v", logPath, err)
 	}
-	configPath := writeRotationConfig(t, dir, logPath, generator)
+	configPath := writeSingleFileConfig(t, dir, logPath, generator)
 
 	flingOut := startFling(t, bin, configPath, host)
 	if !waitFor(tailReadyTimeout, func() bool {
@@ -1074,7 +1078,7 @@ func firstN(items []string, n int) []string {
 	return items[:n]
 }
 
-func writeRotationConfig(t *testing.T, dir, logPath, generator string) string {
+func writeSingleFileConfig(t *testing.T, dir, logPath, generator string) string {
 	t.Helper()
 
 	const tmpl = `{
@@ -1098,7 +1102,85 @@ func writeRotationConfig(t *testing.T, dir, logPath, generator string) string {
 	path := filepath.Join(dir, "config.json")
 	body := fmt.Sprintf(tmpl, logPath, generator, integrationProject, integrationTopic)
 	if err := os.WriteFile(path, []byte(body), 0644); err != nil {
-		t.Fatalf("could not write rotation config: %v", err)
+		t.Fatalf("could not write config: %v", err)
 	}
 	return path
+}
+
+// --- Throughput --------------------------------------------------------------
+
+const (
+	// throughputLines is pre-written before fling starts, so the whole backlog
+	// is available at once and the only limit is how fast fling publishes.
+	throughputLines = 5000
+	// throughputTimeout is the bound the backlog must ship within. Publishing
+	// one message at a time and waiting on each managed about 80 a second
+	// against the emulator, over a minute for this backlog; batched publishing
+	// clears it in a few seconds. The gap is wide enough that this measures
+	// which of the two fling is doing, not how fast the machine is.
+	throughputTimeout = 20 * time.Second
+)
+
+// TestPublishThroughput guards against fling falling back to publishing one
+// message at a time. A busy app writes faster than that, and once fling's
+// backlog passes its output buffer the tailer blocks and lines arrive late -
+// or, before the in-tree tailer, not at all.
+func TestPublishThroughput(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "throughput"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+
+	logPath := filepath.Join(dir, "backlog.log")
+	backlog := make([]string, throughputLines)
+	for i := range backlog {
+		backlog[i] = fmt.Sprintf("%s seq=%d", generator, i)
+	}
+	if err := os.WriteFile(logPath, []byte(strings.Join(backlog, "\n")+"\n"), 0644); err != nil {
+		t.Fatalf("could not write %s: %v", logPath, err)
+	}
+	configPath := writeSingleFileConfig(t, dir, logPath, generator)
+
+	flingOut := startFling(t, bin, configPath, host)
+	if !waitFor(tailReadyTimeout, func() bool {
+		return strings.Contains(flingOut.String(), logPath)
+	}) {
+		t.Fatalf("fling never reported tailing %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	start := time.Now()
+	if !waitFor(throughputTimeout, func() bool { return got.counts()[generator] >= throughputLines }) {
+		n := got.counts()[generator]
+		t.Fatalf("published %d of %d lines in %s (%.0f lines/s); fling is not batching\nfling output (tail):\n%s",
+			n, throughputLines, throughputTimeout, float64(n)/throughputTimeout.Seconds(),
+			lastLines(flingOut.String(), 20))
+	}
+	elapsed := time.Since(start)
+	t.Logf("published %d lines in %s (%.0f lines/s)",
+		throughputLines, elapsed.Round(time.Millisecond), float64(throughputLines)/elapsed.Seconds())
+
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	seen := make(map[string]int, throughputLines)
+	for _, msg := range got.forGenerator(generator) {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	var missing, duplicated int
+	for _, text := range backlog {
+		switch seen[text] {
+		case 0:
+			missing++
+		case 1:
+		default:
+			duplicated++
+		}
+	}
+	if missing > 0 || duplicated > 0 {
+		t.Errorf("%d missing and %d duplicated of %d lines", missing, duplicated, throughputLines)
+	}
 }
