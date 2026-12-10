@@ -1398,7 +1398,81 @@ func TestGracefulShutdown(t *testing.T) {
 const (
 	publishFailuresLog       = "Publishes failed during shutdown"
 	outputsMissedDeadlineLog = "Outputs did not flush before the shutdown timeout"
+	inputsAbortedLog         = "Inputs did not finish in time; aborting them"
+	abortDroppedLog          = "Events dropped by the input abort"
 )
+
+const (
+	// abortBacklog is far past what an unreachable Pub/Sub lets fling hold - a
+	// thousand messages outstanding in the client plus a thousand in the output
+	// channel - so the file worker is certain to be blocked when SIGTERM lands.
+	abortBacklog = 5000
+	// abortShutdownTimeout is the --shutdown-timeout the abort test runs with,
+	// short so the test is quick.
+	abortShutdownTimeout = 3 * time.Second
+)
+
+// TestShutdownAbortsStuckInputs points fling at a Pub/Sub that never answers, so
+// every publish keeps retrying, flow control fills, and the file worker blocks
+// handing events to its full output channel. On SIGTERM it can never deliver its
+// file to EOF. It must be aborted at the input deadline - it is blocked on a
+// channel send, so this is the case that proves the abort reaches it there - and
+// fling must report what it dropped, still give the outputs their turn, and exit
+// non-zero within the shutdown timeout.
+//
+// No emulator: an address nothing listens on is the outage.
+func TestShutdownAbortsStuckInputs(t *testing.T) {
+	const generator = "shutdown-abort"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	deadHost := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+
+	logPath := filepath.Join(dir, "backlog.log")
+	backlog := make([]string, abortBacklog)
+	for i := range backlog {
+		backlog[i] = fmt.Sprintf("%s seq=%d", generator, i)
+	}
+	if err := os.WriteFile(logPath, []byte(strings.Join(backlog, "\n")+"\n"), 0644); err != nil {
+		t.Fatalf("could not write %s: %v", logPath, err)
+	}
+	configPath := writeSingleFileConfig(t, dir, logPath, generator)
+
+	fling := startFlingProcess(t, bin, configPath, deadHost, "--shutdown-timeout", abortShutdownTimeout.String())
+	if !waitFor(tailReadyTimeout, func() bool { return strings.Contains(fling.out.String(), logPath) }) {
+		t.Fatalf("fling never reported tailing %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(fling.out.String(), 40))
+	}
+
+	if err := fling.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("could not signal fling: %v", err)
+	}
+	exited, exitErr := fling.waitExit(shutdownExitTimeout)
+	if !exited {
+		t.Fatalf("fling had not exited %s after SIGTERM with --shutdown-timeout %s\nfling output (tail):\n%s",
+			shutdownExitTimeout, abortShutdownTimeout, lastLines(fling.out.String(), 20))
+	}
+
+	output := fling.out.String()
+	t.Logf("fling shutdown (tail):\n%s", lastLines(output, 4))
+	var exitStatus *exec.ExitError
+	if !errors.As(exitErr, &exitStatus) || exitStatus.ExitCode() != 1 {
+		t.Errorf("fling exited with %v after aborting its inputs, want exit status 1\nfling output (tail):\n%s",
+			exitErr, lastLines(output, 20))
+	}
+	if !strings.Contains(output, inputsAbortedLog) {
+		t.Errorf("fling did not log %q\nfling output (tail):\n%s", inputsAbortedLog, lastLines(output, 20))
+	}
+	if !strings.Contains(output, abortDroppedLog) || strings.Contains(output, `"dropped_events":0`) {
+		t.Errorf("fling did not log %q with a non-zero dropped_events\nfling output (tail):\n%s",
+			abortDroppedLog, lastLines(output, 20))
+	}
+	// Pub/Sub never answers, so the outputs cannot flush either - but they must
+	// have been given the chance, which reaching their deadline shows.
+	if !strings.Contains(output, outputsMissedDeadlineLog) {
+		t.Errorf("fling did not move on to flushing its outputs after the abort\nfling output (tail):\n%s",
+			lastLines(output, 20))
+	}
+}
 
 // TestShutdownReportsFailedPublishes deletes the topic out from under fling and
 // then sends SIGTERM with a multi-line record still assembling. Only the

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1256,7 +1258,7 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 
 	t.Run("delivers to a known output", func(t *testing.T) {
 		channel := make(chan FlingEvent, 1)
-		dispatchEntry(event, []string{"good"}, map[string]interface{}{"good": channel})
+		dispatchEntry(event, []string{"good"}, &router{channels: map[string]interface{}{"good": channel}})
 
 		select {
 		case got := <-channel:
@@ -1271,7 +1273,7 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 	t.Run("drops an undefined output and says which one", func(t *testing.T) {
 		logs := captureLogs(t)
 
-		dispatchEntry(event, []string{"typo-output"}, map[string]interface{}{})
+		dispatchEntry(event, []string{"typo-output"}, &router{channels: map[string]interface{}{}})
 
 		if !strings.Contains(logs.String(), "typo-output") {
 			t.Errorf("error did not name the offending output, got: %s", logs.String())
@@ -1287,7 +1289,7 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 		channel := make(chan FlingEvent, 1)
 		// The bad name comes first: a guard that returned instead of continuing
 		// would silently cost this file its working output too.
-		dispatchEntry(event, []string{"typo-output", "good"}, map[string]interface{}{"good": channel})
+		dispatchEntry(event, []string{"typo-output", "good"}, &router{channels: map[string]interface{}{"good": channel}})
 
 		select {
 		case <-channel:
@@ -1301,7 +1303,7 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 
 		// Same type assertion, different failure: the key exists but holds
 		// something that cannot be published to.
-		dispatchEntry(event, []string{"wrong-type"}, map[string]interface{}{"wrong-type": "not a channel"})
+		dispatchEntry(event, []string{"wrong-type"}, &router{channels: map[string]interface{}{"wrong-type": "not a channel"}})
 
 		if !strings.Contains(logs.String(), "wrong-type") {
 			t.Errorf("error did not name the offending output, got: %s", logs.String())
@@ -1309,7 +1311,7 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 	})
 
 	t.Run("an empty output list is a no-op", func(t *testing.T) {
-		dispatchEntry(event, nil, map[string]interface{}{})
+		dispatchEntry(event, nil, &router{channels: map[string]interface{}{}})
 	})
 }
 
@@ -1318,7 +1320,7 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 // aggregator would splice one file's continuation lines into the other's record.
 func TestSourceAggregatorsKeepInterleavedFilesApart(t *testing.T) {
 	out := make(chan FlingEvent, 16)
-	outputs := map[string]interface{}{"test": out}
+	outputs := &router{channels: map[string]interface{}{"test": out}}
 	file := FlingInFile{
 		Path:    "/var/log/app.log",
 		Outputs: []string{"test"},
@@ -1440,7 +1442,7 @@ func TestShutdownReportsPublishFailuresDuringTheDrain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
 
-			life := &lifecycle{ctx: context.Background()}
+			life := newLifecycle(context.Background())
 			life.publishFailures.Add(tc.failedBefore)
 			channels := map[string]interface{}{"out": startFakeOutput(life, tc.failedAtFlush)}
 
@@ -1454,6 +1456,85 @@ func TestShutdownReportsPublishFailuresDuringTheDrain(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The shutdown phases with a real file worker. An input still blocked on a full
+// output channel when its share of the timeout runs out must be aborted - which
+// it can only observe from inside that blocked send - and the outputs must then
+// be closed and flushed, so what was queued before the abort still ships.
+func TestShutdownAbortsAnInputBlockedOnAFullOutput(t *testing.T) {
+	logs := captureLogs(t)
+
+	path := filepath.Join(t.TempDir(), "backlog.log")
+	var backlog strings.Builder
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&backlog, "line %d\n", i)
+	}
+	if err := os.WriteFile(path, []byte(backlog.String()), 0644); err != nil {
+		t.Fatalf("could not write %s: %v", path, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	life := newLifecycle(ctx)
+	out := make(chan FlingEvent, 1)
+	channels := map[string]interface{}{"out": out}
+	file := FlingInFile{Path: path, ReadFromBeginning: true, Outputs: []string{"out"}}
+	startFileWorker(file, life.router(channels), life)
+
+	// A stalled output: it takes nothing until every input is gone, so the
+	// worker is certain to be blocked on the channel when the deadline passes.
+	// Started after the worker, so the Wait below cannot see a zero count.
+	var received int
+	outputDone := make(chan struct{})
+	life.outputs.Add(1)
+	go func() {
+		defer life.outputs.Done()
+		defer close(outputDone)
+		life.inputs.Wait()
+		for range out {
+			received++
+		}
+	}()
+
+	if !waitFor(5*time.Second, func() bool { return len(out) == cap(out) }) {
+		t.Fatalf("worker never filled the output channel; got %d of %d", len(out), cap(out))
+	}
+
+	cancel()
+	// shutdown bounds itself by this, so the output having drained when it
+	// returns is what proves the flush fit inside it.
+	if life.shutdown(channels, 400*time.Millisecond) {
+		t.Error("shutdown reported success after aborting an input")
+	}
+	select {
+	case <-outputDone:
+	default:
+		t.Fatalf("shutdown returned without the output draining a closed channel\nlogs:\n%s", logs)
+	}
+	if received != 1 {
+		t.Errorf("output flushed %d events, want the 1 queued before the abort", received)
+	}
+	dropped := life.dropped.Load()
+	if dropped < 1 {
+		t.Errorf("counted %d dropped events, want at least the send the worker was blocked in", dropped)
+	}
+	if want := fmt.Sprintf(`"dropped_events":%d`, dropped); !strings.Contains(logs.String(), want) {
+		t.Errorf("shutdown did not log %s\nlogs:\n%s", want, logs)
+	}
+}
+
+func TestOutputGrace(t *testing.T) {
+	for timeout, want := range map[time.Duration]time.Duration{
+		400 * time.Millisecond: 100 * time.Millisecond,
+		4 * time.Second:        time.Second,
+		10 * time.Second:       2 * time.Second,
+		time.Minute:            2 * time.Second,
+	} {
+		if got := outputGrace(timeout); got != want {
+			t.Errorf("outputGrace(%s) = %s, want %s", timeout, got, want)
+		}
 	}
 }
 

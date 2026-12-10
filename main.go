@@ -236,7 +236,7 @@ func main() {
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stopSignals()
-	life := &lifecycle{ctx: ctx}
+	life := newLifecycle(ctx)
 
 	//start up go routines for any outputs
 	outputChannels := handleOutputs(config.Output, life)
@@ -259,32 +259,85 @@ func main() {
 }
 
 // lifecycle - what shutdown needs to stop fling in order. Inputs are told to
-// finish when ctx is done; outputs run until their channels are closed, which
-// can only happen once every input has stopped sending to them.
+// finish when ctx is done, and aborted if they miss their deadline; outputs run
+// until their channels are closed, which can only happen once every input has
+// stopped sending to them.
 type lifecycle struct {
 	ctx     context.Context
 	inputs  sync.WaitGroup
 	outputs sync.WaitGroup
+
+	// abort is closed when inputs miss their share of the shutdown timeout.
+	// File workers then stop waiting on full output channels, stop their
+	// tailers, and exit, so the outputs still get their turn to flush.
+	abort chan struct{}
+	// dropped counts event deliveries abandoned because of the abort, one per
+	// output an event was bound for.
+	dropped atomic.Int64
 
 	// publishFailures counts publishes that failed for good, across every
 	// Pub/Sub output, for the life of the process.
 	publishFailures atomic.Int64
 }
 
+func newLifecycle(ctx context.Context) *lifecycle {
+	return &lifecycle{ctx: ctx, abort: make(chan struct{})}
+}
+
+// router - what file inputs hand their events to
+func (l *lifecycle) router(channels map[string]interface{}) *router {
+	return &router{channels: channels, abort: l.abort, dropped: &l.dropped}
+}
+
+// maxOutputGrace caps how much of the shutdown timeout is held back from the
+// inputs, so the outputs have time to flush what they did deliver.
+const maxOutputGrace = 2 * time.Second
+
+// outputGrace - the part of the shutdown timeout reserved for outputs: a quarter
+// of it, at most maxOutputGrace.
+func outputGrace(timeout time.Duration) time.Duration {
+	if grace := timeout / 4; grace < maxOutputGrace {
+		return grace
+	}
+
+	return maxOutputGrace
+}
+
 // shutdown ships what is already written and exits the workers in order: every
 // input delivers its files to EOF and flushes assembling records, then each
-// output drains its channel and flushes its client. It reports whether that all
-// finished within timeout with nothing lost along the way.
+// output drains its channel and flushes its client. Inputs get the timeout less
+// outputGrace; one still delivering then is aborted, and what it drops is
+// counted, so that events already queued from healthy inputs are still flushed.
+// It reports whether everything finished within timeout with nothing lost along
+// the way.
 func (l *lifecycle) shutdown(outputChannels map[string]interface{}, timeout time.Duration) bool {
 	log.WithFields(log.Fields{"timeout": timeout}).Info("Shutting down: shipping what is already written")
-	deadline := time.After(timeout)
+	deadline, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	inputDeadline, cancelInputs := context.WithTimeout(deadline, timeout-outputGrace(timeout))
+	defer cancelInputs()
 	failuresBefore := l.publishFailures.Load()
+	clean := true
 
-	if !waitOrDeadline(&l.inputs, deadline) {
-		// Inputs may still send, so the output channels cannot be closed.
-		log.WithFields(log.Fields{"timeout": timeout}).Error("Inputs did not finish before the shutdown timeout; unshipped lines are lost")
+	if !waitOrDone(&l.inputs, inputDeadline.Done()) {
+		clean = false
+		log.WithFields(log.Fields{
+			"timeout":      timeout,
+			"output_grace": outputGrace(timeout),
+		}).Error("Inputs did not finish in time; aborting them")
+		close(l.abort)
 
-		return false
+		// An aborted input exits without waiting on anything, so this is quick;
+		// but until it has, it may still send, and the channels must stay open.
+		if !waitOrDone(&l.inputs, deadline.Done()) {
+			log.WithFields(log.Fields{"timeout": timeout}).Error("Inputs did not stop after the abort; queued events are lost")
+
+			return false
+		}
+
+		log.WithFields(log.Fields{
+			"dropped_events": l.dropped.Load(),
+		}).Error("Events dropped by the input abort; lines not yet read from the files are lost too and not counted")
 	}
 
 	for _, channel := range outputChannels {
@@ -293,7 +346,7 @@ func (l *lifecycle) shutdown(outputChannels map[string]interface{}, timeout time
 		}
 	}
 
-	if !waitOrDeadline(&l.outputs, deadline) {
+	if !waitOrDone(&l.outputs, deadline.Done()) {
 		log.WithFields(log.Fields{"timeout": timeout}).Error("Outputs did not flush before the shutdown timeout; queued events are lost")
 
 		return false
@@ -311,10 +364,11 @@ func (l *lifecycle) shutdown(outputChannels map[string]interface{}, timeout time
 		return false
 	}
 
-	return true
+	return clean
 }
 
-func waitOrDeadline(wg *sync.WaitGroup, deadline <-chan time.Time) bool {
+// waitOrDone reports whether wg finished before stop was closed
+func waitOrDone(wg *sync.WaitGroup, stop <-chan struct{}) bool {
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -324,8 +378,50 @@ func waitOrDeadline(wg *sync.WaitGroup, deadline <-chan time.Time) bool {
 	select {
 	case <-done:
 		return true
-	case <-deadline:
+	case <-stop:
 		return false
+	}
+}
+
+// router - hands a file input's events to the outputs it names. Until abort is
+// closed it waits on a full output channel, which is how a slow output pushes
+// back on the tail; after, it stops delivering and counts what it drops.
+type router struct {
+	channels map[string]interface{}
+	// abort may be nil, which never fires.
+	abort   <-chan struct{}
+	dropped *atomic.Int64
+}
+
+// aborted reports whether the abort has fired
+func (r *router) aborted() bool {
+	select {
+	case <-r.abort:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *router) send(channel chan FlingEvent, event FlingEvent) {
+	// Checked on its own first: a channel with room would otherwise win the
+	// select below half the time, and an aborted input is meant to stop.
+	if r.aborted() {
+		r.drop()
+
+		return
+	}
+
+	select {
+	case channel <- event:
+	case <-r.abort:
+		r.drop()
+	}
+}
+
+func (r *router) drop() {
+	if r.dropped != nil {
+		r.dropped.Add(1)
 	}
 }
 
@@ -398,7 +494,7 @@ func validateOutputNames(output FlingOutput) error {
 }
 
 func handleInputs(input FlingInput, outputChannels map[string]interface{}, life *lifecycle) {
-	handleInFiles(input.Files, outputChannels, life)
+	handleInFiles(input.Files, life.router(outputChannels), life)
 	//handleInPubSub(input.PubSubs, outputChannels)
 }
 
@@ -739,7 +835,7 @@ func pubSubInitEntry(topicName string) map[string]interface{} {
 	return logEntry
 }
 
-func handleInFiles(files []FlingInFile, outputs map[string]interface{}, life *lifecycle) {
+func handleInFiles(files []FlingInFile, outputs *router, life *lifecycle) {
 	for _, file := range files {
 		if file.IsGlob {
 			life.inputs.Add(1)
@@ -756,7 +852,7 @@ func handleInFiles(files []FlingInFile, outputs map[string]interface{}, life *li
 // fileInGlobWatcher - starts a worker for each new match until shutdown. It holds
 // its own place in life.inputs while starting them, so a worker's Add always
 // lands while the count is above zero.
-func fileInGlobWatcher(file FlingInFile, outputs map[string]interface{}, life *lifecycle) {
+func fileInGlobWatcher(file FlingInFile, outputs *router, life *lifecycle) {
 	if file.GlobInterval == 0 {
 		file.GlobInterval = 30
 	}
@@ -787,7 +883,7 @@ func fileInGlobWatcher(file FlingInFile, outputs map[string]interface{}, life *l
 
 }
 
-func startFileWorker(file FlingInFile, outputs map[string]interface{}, life *lifecycle) {
+func startFileWorker(file FlingInFile, outputs *router, life *lifecycle) {
 	log.WithFields(log.Fields{
 		"path": file.Path,
 	}).Info("Adding tail for file")
@@ -799,8 +895,9 @@ func startFileWorker(file FlingInFile, outputs map[string]interface{}, life *lif
 }
 
 // fileInWorker - tails one path until ctx is done, then delivers what is already
-// written, flushes what is still assembling, and returns.
-func fileInWorker(file FlingInFile, outputs map[string]interface{}, ctx context.Context) {
+// written, flushes what is still assembling, and returns. If shutdown aborts it
+// first, it abandons the rest and returns at once.
+func fileInWorker(file FlingInFile, outputs *router, ctx context.Context) {
 	t := newTailer(file.Path, file.ReadFromBeginning)
 	shutdown := ctx.Done()
 
@@ -824,6 +921,16 @@ func fileInWorker(file FlingInFile, outputs map[string]interface{}, ctx context.
 			// then Lines closes and the case below returns.
 			t.Finish()
 			shutdown = nil
+		case <-outputs.abort:
+			// Shutdown ran out of time for inputs with this one still
+			// delivering. Stop abandons whatever the tailer has not handed
+			// over; anything still assembling is dispatched into the abort,
+			// which drops and counts it.
+			t.Stop()
+			aggregators.retireAll(file, outputs)
+			log.WithFields(log.Fields{"path": file.Path}).Warn("Input aborted by the shutdown deadline; lines not yet read are lost")
+
+			return
 		case line, ok := <-t.Lines:
 			if !ok {
 				// Anything still assembling was cut short by the shutdown, not
@@ -909,7 +1016,7 @@ func (s *sourceAggregators) forSource(source int) *multilineAggregator {
 	return aggregator
 }
 
-func (s *sourceAggregators) idleFlush(tick time.Time, file FlingInFile, outputs map[string]interface{}) {
+func (s *sourceAggregators) idleFlush(tick time.Time, file FlingInFile, outputs *router) {
 	if s == nil {
 		return
 	}
@@ -921,7 +1028,7 @@ func (s *sourceAggregators) idleFlush(tick time.Time, file FlingInFile, outputs 
 	}
 }
 
-func (s *sourceAggregators) retire(source int, file FlingInFile, outputs map[string]interface{}) {
+func (s *sourceAggregators) retire(source int, file FlingInFile, outputs *router) {
 	if s == nil {
 		return
 	}
@@ -932,7 +1039,7 @@ func (s *sourceAggregators) retire(source int, file FlingInFile, outputs map[str
 	}
 }
 
-func (s *sourceAggregators) retireAll(file FlingInFile, outputs map[string]interface{}) {
+func (s *sourceAggregators) retireAll(file FlingInFile, outputs *router) {
 	if s == nil {
 		return
 	}
@@ -944,7 +1051,7 @@ func (s *sourceAggregators) retireAll(file FlingInFile, outputs map[string]inter
 
 // dispatchLine - feed one physical line through the aggregator, if there is one,
 // and dispatch whatever records completed
-func dispatchLine(line *tailLine, aggregator *multilineAggregator, file FlingInFile, outputs map[string]interface{}) {
+func dispatchLine(line *tailLine, aggregator *multilineAggregator, file FlingInFile, outputs *router) {
 	if aggregator == nil {
 		// A zero Lines omits the multiline field entirely, so events from
 		// non-multiline sources are byte-identical to before.
@@ -960,7 +1067,7 @@ func dispatchLine(line *tailLine, aggregator *multilineAggregator, file FlingInF
 
 // flushPartialAndDispatch - emit a record cut short by shutdown or by its file
 // finishing a drain, if one was still assembling
-func flushPartialAndDispatch(aggregator *multilineAggregator, file FlingInFile, outputs map[string]interface{}) {
+func flushPartialAndDispatch(aggregator *multilineAggregator, file FlingInFile, outputs *router) {
 	if aggregator == nil {
 		return
 	}
@@ -1338,7 +1445,7 @@ func appendLogFlag(existing interface{}, flag string) []string {
 
 // dispatchEvent - turn one assembled record into a FlingEvent and hand it to the
 // outputs the input is wired to
-func dispatchEvent(event aggregatedEvent, file FlingInFile, outputs map[string]interface{}) {
+func dispatchEvent(event aggregatedEvent, file FlingInFile, outputs *router) {
 	var logEntry map[string]interface{}
 
 	log.WithFields(log.Fields{
@@ -1402,16 +1509,18 @@ func handleInjections(logEntry *map[string]interface{}, injections []FlingInject
 	}
 }
 
-func dispatchEntry(event FlingEvent, outputs []string, channels map[string]interface{}) {
+// dispatchEntry - hand event to each named output, waiting on a full one until
+// shutdown aborts the input
+func dispatchEntry(event FlingEvent, outputs []string, r *router) {
 	for _, output := range outputs {
-		ch, ok := channels[output].(chan FlingEvent)
+		ch, ok := r.channels[output].(chan FlingEvent)
 		if !ok {
 			log.WithFields(log.Fields{
 				"output": output,
 			}).Error("File references unknown output; dropping event")
 			continue
 		}
-		ch <- event
+		r.send(ch, event)
 	}
 }
 
