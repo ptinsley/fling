@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -188,20 +189,27 @@ func (t *tailer) run() {
 		// idle - no file has more to read right now, so sleep before the next
 		// pass. allAtEOF - and none of them is failing to read either.
 		idle, allAtEOF := true, true
-		currentAtEOF := false
+		// atEOF - the file read as current reached EOF, so nothing is buffered
+		// that a rewind after truncation would discard.
+		current, atEOF := t.current, false
 
-		if t.current != nil {
-			res, ok := t.read(t.current)
+		if current != nil {
+			res, ok := t.read(current)
 			if !ok {
 				return
 			}
 			idle = idle && res != readBatchFull
 			allAtEOF = allAtEOF && res == readAtEOF
-			currentAtEOF = res == readAtEOF
+			atEOF = res == readAtEOF
 		}
 
-		kept := t.draining[:0]
-		for _, f := range t.draining {
+		// Any send can rotate files into the list or re-adopt one out of it
+		// (see send), so walk a copy and change the list itself only by
+		// identity.
+		for _, f := range slices.Clone(t.draining) {
+			if f == t.current {
+				continue // re-adopted, and read as current
+			}
 			res, ok := t.read(f)
 			if !ok {
 				return
@@ -209,17 +217,14 @@ func (t *tailer) run() {
 			idle = idle && res != readBatchFull
 			allAtEOF = allAtEOF && res == readAtEOF
 
-			if res == readAtEOF && time.Since(f.lastRead) >= t.drainWindow {
+			if f != t.current && res == readAtEOF && time.Since(f.lastRead) >= t.drainWindow {
+				t.removeDraining(f)
 				log.WithFields(log.Fields{"path": t.path}).Info("Finished draining rotated file")
 				if !t.retire(f) {
 					return
 				}
-
-				continue
 			}
-			kept = append(kept, f)
 		}
-		t.draining = kept
 
 		if allAtEOF && t.finishing() {
 			t.flushPartials()
@@ -233,11 +238,24 @@ func (t *tailer) run() {
 		}
 
 		if t.current != nil {
-			if !t.checkCurrent(currentAtEOF) {
+			if !t.checkCurrent(atEOF && t.current == current) {
 				return
 			}
 		}
 	}
+}
+
+// removeDraining takes f off the draining list, leaving no reference to it in
+// the list's spare capacity.
+func (t *tailer) removeDraining(f *followedFile) {
+	i := slices.Index(t.draining, f)
+	if i < 0 {
+		return
+	}
+	last := len(t.draining) - 1
+	copy(t.draining[i:], t.draining[i+1:])
+	t.draining[last] = nil
+	t.draining = t.draining[:last]
 }
 
 // openCurrent tries to open the path as the current file, logging a failure
@@ -281,13 +299,10 @@ func (t *tailer) open() error {
 
 	// A file moved away and then restored is one still draining. Pick it back
 	// up where it was rather than reading it again under a new Source.
-	for i, f := range t.draining {
+	for _, f := range t.draining {
 		if os.SameFile(f.info, info) {
 			file.Close()
-			last := len(t.draining) - 1
-			copy(t.draining[i:], t.draining[i+1:])
-			t.draining[last] = nil
-			t.draining = t.draining[:last]
+			t.removeDraining(f)
 			t.current = f
 			log.WithFields(log.Fields{"path": t.path}).Info("Following file")
 
@@ -319,11 +334,33 @@ func (t *tailer) open() error {
 }
 
 // checkCurrent compares the current file with what is at the path now. A
-// rotated file moves to the draining list and the next pass opens the new one;
-// a truncated one is read again from the start. Truncation is only looked for
+// rotated file moves to the draining list and the new one is opened; a
+// truncated one is read again from the start. Truncation is only looked for
 // once the file is at EOF, with nothing buffered that a rewind would discard.
 // It returns false once stopped.
 func (t *tailer) checkCurrent(atEOF bool) bool {
+	f := t.current
+
+	current := t.checkRotation()
+	if current == nil {
+		return true
+	}
+
+	// A file is never smaller than what has been read from it - unless it was
+	// truncated in place (copytruncate).
+	if !atEOF || current.Size() >= f.consumed {
+		return true
+	}
+
+	return t.restartTruncated(f)
+}
+
+// checkRotation looks at the path. If the current file is no longer there it
+// moves to the draining list and whatever is there now is opened straight away:
+// while the consumer is blocked this may be the only look the tailer gets
+// before that file is rotated away too. It returns what is at the path when
+// that is still the current file, and nil otherwise.
+func (t *tailer) checkRotation() os.FileInfo {
 	f := t.current
 
 	current, err := os.Stat(t.path)
@@ -336,28 +373,23 @@ func (t *tailer) checkCurrent(atEOF bool) bool {
 			log.WithFields(log.Fields{"path": t.path, "error": err}).Warn("Couldn't check tailed path for rotation, keeping the current file")
 		}
 
-		return true
+		return nil
 	}
 	t.statErr = ""
 
-	if err != nil || !os.SameFile(f.info, current) {
-		// Renamed away or deleted: nothing more reaches this file through the
-		// path, but writers holding it open may still append.
-		log.WithFields(log.Fields{"path": t.path}).Info("File rotated, draining the old file while following the new one")
-		f.lastRead = time.Now()
-		t.draining = append(t.draining, f)
-		t.current = nil
-
-		return true
+	if err == nil && os.SameFile(f.info, current) {
+		return current
 	}
 
-	// A file is never smaller than what has been read from it - unless it was
-	// truncated in place (copytruncate).
-	if !atEOF || current.Size() >= f.consumed {
-		return true
-	}
+	// Renamed away or deleted: nothing more reaches this file through the
+	// path, but writers holding it open may still append.
+	log.WithFields(log.Fields{"path": t.path}).Info("File rotated, draining the old file while following the new one")
+	f.lastRead = time.Now()
+	t.draining = append(t.draining, f)
+	t.current = nil
+	t.openCurrent()
 
-	return t.restartTruncated(f)
+	return nil
 }
 
 // restartTruncated reads a truncated file again from the start. What was there
@@ -519,13 +551,44 @@ func (t *tailer) closeAll() {
 	}
 }
 
+// send hands line to the consumer, returning false once stopped. While the
+// consumer is not receiving it keeps an eye on the path, so each file rotated
+// in is opened while it is there to open; otherwise two rotations during one
+// wait lose the file in between.
 func (t *tailer) send(line *tailLine) bool {
 	select {
 	case t.Lines <- line:
 		return true
 	case <-t.stop:
 		return false
+	default:
 	}
+
+	ticker := time.NewTicker(t.pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case t.Lines <- line:
+			return true
+		case <-t.stop:
+			return false
+		case <-ticker.C:
+			t.watchPath()
+		}
+	}
+}
+
+// watchPath is the rotation half of checkCurrent, for use while blocked on the
+// consumer. Truncation waits for the main loop: rewinding now would discard
+// whatever reader has buffered.
+func (t *tailer) watchPath() {
+	if t.current == nil {
+		t.openCurrent()
+
+		return
+	}
+	t.checkRotation()
 }
 
 func (t *tailer) sleep() bool {

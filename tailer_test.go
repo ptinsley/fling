@@ -480,6 +480,65 @@ func TestTailerCopyTruncateLosesNoBufferedLines(t *testing.T) {
 	}
 }
 
+// Two rotations while the consumer is not receiving: app.log is renamed, a new
+// one appears, and that is renamed away too before the consumer takes another
+// line. The middle generation was only ever at the path while the tailer was
+// blocked, so the tailer must look at the path while blocked or lose it.
+func TestTailerKeepsEveryGenerationRotatedWhileBlocked(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "gen0-1\ngen0-2\n")
+
+	logs := recordLogs(t, path)
+	tl := startTestTailer(t, path, true)
+	// Take one line so the tailer is blocked handing over the next.
+	expectLines(t, tl, "gen0-1")
+
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "gen1-1\n")
+	logs.waitFor(t, "Following file", 2)
+
+	if err := os.Rename(path, path+".2"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "gen2-1\n")
+	logs.waitFor(t, "Following file", 3)
+
+	got := expectLinesUnordered(t, tl, "gen0-2", "gen1-1", "gen2-1")
+	sources := map[int]bool{}
+	for _, line := range got {
+		sources[line.Source] = true
+	}
+	if len(sources) != 3 {
+		t.Errorf("three generations arrived under %d Sources, want 3", len(sources))
+	}
+}
+
+// A retired file must not stay reachable through the draining list's spare
+// capacity, holding its buffers for the life of the tailer.
+func TestTailerDropsRetiredFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	tl := startTailer(path, true, testPollInterval, testShortDrainWindow)
+	appendFile(t, path, "old\n")
+	old := expectLines(t, tl, "old")[0].Source
+	if err := os.Rename(path, path+".0"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "")
+	expectEnd(t, tl, old)
+
+	// Stop waits for the run goroutine to exit, so its state can be read.
+	tl.Stop()
+	for i, f := range tl.draining[:cap(tl.draining)] {
+		if i >= len(tl.draining) && f != nil {
+			t.Errorf("draining list still references retired Source %d beyond its length", f.source)
+		}
+	}
+}
+
 func TestTailerStopDoesNotWaitForTheConsumer(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "pending-1\npending-2\n")
