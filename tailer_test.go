@@ -606,6 +606,141 @@ func TestTailerFinishDeliversEverythingWrittenThenCloses(t *testing.T) {
 	}
 }
 
+// expectClosed waits for Lines to close, failing on anything delivered first.
+func expectClosed(t *testing.T, tl *tailer) {
+	t.Helper()
+
+	select {
+	case line, ok := <-tl.Lines:
+		if ok {
+			t.Fatalf("got %+v, want Lines closed", line)
+		}
+	case <-time.After(testLineTimeout):
+		t.Fatalf("Lines still open %s after Finish", testLineTimeout)
+	}
+}
+
+// A file rotated in just before shutdown, while the tailer was blocked on the
+// consumer, is still shipped: Finish looks at the path before deciding it is
+// done. The poll interval is longer than the test, so nothing else looks.
+func TestTailerFinishPicksUpAFileRotatedInJustBefore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "old-1\nold-2\n")
+
+	tl := startTestTailerWith(t, path, true, time.Hour, time.Hour)
+	expectLines(t, tl, "old-1")
+
+	if err := os.Rename(path, path+".0"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "new-1\n")
+	tl.Finish()
+
+	expectLinesUnordered(t, tl, "old-2", "new-1")
+	expectClosed(t, tl)
+}
+
+// The same for a copytruncate just before shutdown.
+func TestTailerFinishPicksUpATruncationJustBefore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "a fairly long line 1\na fairly long line 2\n")
+
+	tl := startTestTailerWith(t, path, true, time.Hour, time.Hour)
+	old := expectLines(t, tl, "a fairly long line 1")[0].Source
+
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, path, "after\n")
+	tl.Finish()
+
+	expectLines(t, tl, "a fairly long line 2")
+	expectEnd(t, tl, old)
+	if got := expectLines(t, tl, "after")[0]; got.Source == old {
+		t.Errorf("content after the truncation shares Source %d with the content before", old)
+	}
+	expectClosed(t, tl)
+}
+
+// A file that is written continuously never reaches EOF. Finish still
+// completes: it delivers what was written when it began, at least, and stops.
+// The consumer is throttled below the writer's rate, so the tailer is never
+// at EOF and only the snapshot can end it.
+func TestTailerFinishCompletesAgainstAWriterThatKeepsWriting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	var (
+		mu      sync.Mutex
+		written int
+	)
+	stopWriting := make(chan struct{})
+	writerDone := make(chan struct{})
+	writer, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(writerDone)
+		defer writer.Close()
+		for n := 0; ; {
+			select {
+			case <-stopWriting:
+				return
+			default:
+			}
+			var chunk strings.Builder
+			for i := 0; i < 50; i++ {
+				fmt.Fprintf(&chunk, "w%07d\n", n+i)
+			}
+			if _, err := writer.WriteString(chunk.String()); err != nil {
+				return
+			}
+			n += 50
+			mu.Lock()
+			written = n
+			mu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	t.Cleanup(func() {
+		close(stopWriting)
+		<-writerDone
+	})
+
+	tl := startTestTailer(t, path, true)
+	expectLines(t, tl, "w0000000")
+
+	mu.Lock()
+	writtenBeforeFinish := written
+	mu.Unlock()
+	tl.Finish()
+
+	received := 1
+	deadline := time.After(testLineTimeout)
+	for {
+		select {
+		case line, ok := <-tl.Lines:
+			if !ok {
+				if received < writtenBeforeFinish {
+					t.Fatalf("Lines closed after %d lines, want at least the %d written before Finish", received, writtenBeforeFinish)
+				}
+
+				return
+			}
+			if want := fmt.Sprintf("w%07d", received); line.Text != want {
+				t.Fatalf("line %d is %q, want %q", received, line.Text, want)
+			}
+			received++
+			if received%10 == 0 {
+				time.Sleep(time.Millisecond)
+			}
+		case <-deadline:
+			t.Fatalf("Finish had not completed after %s against a continuous writer; %d lines received, %d written before Finish", testLineTimeout, received, writtenBeforeFinish)
+		}
+	}
+}
+
 // requirePermissions fails a test that provokes errors with chmod when run as
 // root, where permission bits are not enforced and nothing would be provoked.
 func requirePermissions(t *testing.T) {

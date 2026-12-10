@@ -75,6 +75,22 @@ type followedFile struct {
 	// readErr - the outstanding read error, if any. Such a file may hold lines
 	// not yet read, so it is not at EOF.
 	readErr string
+	// atEOF - the last read reached EOF.
+	atEOF bool
+	// target - once finishing, the offset this file must be read to: its size
+	// when the finish began, or when it was discovered during the finish.
+	target int64
+}
+
+// finished reports whether a finishing tailer is done with f: read to its
+// target, finishing any line that crosses it, or to EOF if the file has shrunk
+// since. A file failing to read is not done, whatever its offset says.
+func (f *followedFile) finished() bool {
+	if f.readErr != "" {
+		return false
+	}
+
+	return f.atEOF || (f.consumed >= f.target && len(f.partial) == 0)
 }
 
 // readResult - why read stopped.
@@ -89,7 +105,8 @@ const (
 	readFailed
 )
 
-// tailer - follows one path. Lines is unbuffered and is closed only after Stop.
+// tailer - follows one path. Lines is unbuffered and is closed only after Stop,
+// or once Finish has delivered what it set out to.
 type tailer struct {
 	Lines chan *tailLine
 
@@ -122,6 +139,9 @@ type tailer struct {
 	// problem is logged when it starts rather than on every poll.
 	openErr string
 	statErr string
+	// finishStarted - Finish has been seen and the path reconciled. From here
+	// the set of files is fixed but for truncation, and each has a target.
+	finishStarted bool
 }
 
 // newTailer starts following path. With fromStart false the first open seeks to
@@ -158,11 +178,16 @@ func (t *tailer) Stop() {
 	<-t.done
 }
 
-// Finish asks the tailer to deliver everything already written - to EOF on the
-// current file and on every rotated file still draining, unterminated final
-// lines included - and then close Lines. It does not wait; the consumer keeps
+// Finish asks the tailer to deliver everything already written - on the current
+// file and on every rotated file still draining, unterminated final lines
+// included - and then close Lines. It does not wait; the consumer keeps
 // receiving until Lines closes. Used on shutdown, where every line written
 // before the signal should ship.
+//
+// The path is checked first, so a file rotated in or truncated just before the
+// signal is not missed. Each file is then read to its size at that moment, not
+// to EOF: a file written continuously never reaches EOF, and Finish would never
+// complete.
 func (t *tailer) Finish() {
 	t.finishOnce.Do(func() { close(t.finish) })
 }
@@ -182,24 +207,26 @@ func (t *tailer) run() {
 	defer t.closeAll()
 
 	for {
-		if t.current == nil {
+		if !t.finishStarted && t.finishing() {
+			t.beginFinish()
+		}
+		if t.current == nil && !t.finishStarted {
 			t.openCurrent()
 		}
 
 		// idle - no file has more to read right now, so sleep before the next
-		// pass. allAtEOF - and none of them is failing to read either.
-		idle, allAtEOF := true, true
+		// pass.
+		idle := true
 		// atEOF - the file read as current reached EOF, so nothing is buffered
 		// that a rewind after truncation would discard.
 		current, atEOF := t.current, false
 
-		if current != nil {
+		if current != nil && !t.doneWith(current) {
 			res, ok := t.read(current)
 			if !ok {
 				return
 			}
 			idle = idle && res != readBatchFull
-			allAtEOF = allAtEOF && res == readAtEOF
 			atEOF = res == readAtEOF
 		}
 
@@ -207,15 +234,14 @@ func (t *tailer) run() {
 		// (see send), so walk a copy and change the list itself only by
 		// identity.
 		for _, f := range slices.Clone(t.draining) {
-			if f == t.current {
-				continue // re-adopted, and read as current
+			if f == t.current || t.doneWith(f) {
+				continue // re-adopted and read as current, or finished
 			}
 			res, ok := t.read(f)
 			if !ok {
 				return
 			}
 			idle = idle && res != readBatchFull
-			allAtEOF = allAtEOF && res == readAtEOF
 
 			if f != t.current && res == readAtEOF && time.Since(f.lastRead) >= t.drainWindow {
 				t.removeDraining(f)
@@ -226,7 +252,13 @@ func (t *tailer) run() {
 			}
 		}
 
-		if allAtEOF && t.finishing() {
+		if t.current != nil {
+			if !t.checkCurrent(atEOF && t.current == current) {
+				return
+			}
+		}
+
+		if t.finishStarted && t.allFinished() {
 			t.flushPartials()
 
 			return
@@ -236,13 +268,63 @@ func (t *tailer) run() {
 				return
 			}
 		}
+	}
+}
 
-		if t.current != nil {
-			if !t.checkCurrent(atEOF && t.current == current) {
-				return
-			}
+// beginFinish reconciles the path - a rotation since it was last checked moves
+// the current file to draining and opens the new one, and a missing current
+// file gets one last try - and then gives every file its target. Whatever was
+// learned about EOF before now is forgotten: the path's state is decided again
+// on the next read.
+func (t *tailer) beginFinish() {
+	t.finishStarted = true
+
+	if t.current != nil {
+		t.checkRotation()
+	} else {
+		t.openCurrent()
+	}
+
+	for _, f := range t.files() {
+		f.target = finishTarget(f)
+		f.atEOF = false
+	}
+}
+
+// finishTarget is f's size now, or what has been taken into its buffer if that
+// is more - a truncated file's buffered lines still count.
+func finishTarget(f *followedFile) int64 {
+	target := f.consumed + int64(f.reader.Buffered())
+	if info, err := f.file.Stat(); err == nil && info.Size() > target {
+		target = info.Size()
+	}
+
+	return target
+}
+
+// doneWith reports whether f needs no more reading: only ever once finishing.
+func (t *tailer) doneWith(f *followedFile) bool {
+	return t.finishStarted && f.finished()
+}
+
+func (t *tailer) allFinished() bool {
+	for _, f := range t.files() {
+		if !f.finished() {
+			return false
 		}
 	}
+
+	return true
+}
+
+// files is the current file, if any, then every file still draining.
+func (t *tailer) files() []*followedFile {
+	files := slices.Clone(t.draining)
+	if t.current != nil {
+		files = append([]*followedFile{t.current}, files...)
+	}
+
+	return files
 }
 
 // removeDraining takes f off the draining list, leaving no reference to it in
@@ -337,18 +419,22 @@ func (t *tailer) open() error {
 // rotated file moves to the draining list and the new one is opened; a
 // truncated one is read again from the start. Truncation is only looked for
 // once the file is at EOF, with nothing buffered that a rewind would discard.
-// It returns false once stopped.
+// Once finishing, rotation was settled when the finish began. It returns false
+// once stopped.
 func (t *tailer) checkCurrent(atEOF bool) bool {
 	f := t.current
 
-	current := t.checkRotation()
-	if current == nil {
+	if !t.finishStarted && t.checkRotation() == nil {
+		return true
+	}
+	if !atEOF {
 		return true
 	}
 
 	// A file is never smaller than what has been read from it - unless it was
 	// truncated in place (copytruncate).
-	if !atEOF || current.Size() >= f.consumed {
+	info, err := f.file.Stat()
+	if err != nil || info.Size() >= f.consumed {
 		return true
 	}
 
@@ -412,9 +498,14 @@ func (t *tailer) restartTruncated(f *followedFile) bool {
 	f.reader.Reset(f.file)
 	f.consumed = 0
 	f.readErr = ""
+	f.atEOF = false
 	f.lastRead = time.Now()
 	f.source = t.nextSource
 	t.nextSource++
+	if t.finishStarted {
+		// New content found while finishing: read what is there now.
+		f.target = finishTarget(f)
+	}
 
 	if hasPartial && !t.send(&tailLine{Text: text, Time: time.Now(), Source: oldSource}) {
 		return false
@@ -431,6 +522,12 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 	for sent := 0; sent < tailReadBatch; {
 		// ReadSlice rather than ReadBytes: ReadBytes gathers a whole line before
 		// returning, however long it is.
+		if t.doneWith(f) {
+			// Read to its target; anything after that was written after the
+			// finish began.
+			return readAtEOF, true
+		}
+
 		chunk, err := f.reader.ReadSlice('\n')
 		if len(chunk) > 0 {
 			f.lastRead = time.Now()
@@ -469,6 +566,7 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 		case errors.Is(err, bufio.ErrBufferFull):
 			// Mid-line with reader's buffer full; the line continues.
 		case errors.Is(err, io.EOF):
+			f.atEOF = true
 			if f.readErr != "" {
 				f.readErr = ""
 				log.WithFields(log.Fields{"path": t.path}).Info("Reading tailed file again")
@@ -476,6 +574,7 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 
 			return readAtEOF, true
 		default:
+			f.atEOF = false
 			if msg := err.Error(); msg != f.readErr {
 				f.readErr = msg
 				log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Error reading tailed file")
@@ -526,12 +625,7 @@ func (t *tailer) retire(f *followedFile) bool {
 // flushPartials sends every file's unterminated final line on the way out.
 // Nothing will complete them once fling has exited.
 func (t *tailer) flushPartials() {
-	files := t.draining
-	if t.current != nil {
-		files = append([]*followedFile{t.current}, files...)
-	}
-
-	for _, f := range files {
+	for _, f := range t.files() {
 		text, ok := f.takePartial()
 		if !ok {
 			continue
@@ -583,6 +677,9 @@ func (t *tailer) send(line *tailLine) bool {
 // consumer. Truncation waits for the main loop: rewinding now would discard
 // whatever reader has buffered.
 func (t *tailer) watchPath() {
+	if t.finishStarted {
+		return
+	}
 	if t.current == nil {
 		t.openCurrent()
 
@@ -595,9 +692,10 @@ func (t *tailer) sleep() bool {
 	timer := time.NewTimer(t.pollInterval)
 	defer timer.Stop()
 
-	// Once finishing, a closed finish channel must not cut every sleep short.
+	// Once the finish has begun, a closed finish channel must not cut every
+	// sleep short.
 	finish := t.finish
-	if t.finishing() {
+	if t.finishStarted {
 		finish = nil
 	}
 
