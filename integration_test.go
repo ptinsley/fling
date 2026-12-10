@@ -1570,3 +1570,132 @@ func TestShutdownReportsFailedPublishes(t *testing.T) {
 			"fling output (tail):\n%s", lastLines(output, 20))
 	}
 }
+
+// --- Glob over rotated names -------------------------------------------------
+
+// globCheckLog is what fling logs (at debug, which the suite runs at) each time
+// a glob watcher rescans its pattern.
+const globCheckLog = "Checking for new files in glob"
+
+// TestGlobDoesNotRetailARotatedFile covers a glob broad enough to match the
+// names a file is rotated to, such as app.log*. After app.log becomes
+// app.log.1, the tail that was following it keeps draining app.log.1; the glob
+// watcher must not start a second tail on it. With read_from_beginning that
+// would ship the whole file again, and either way a late write would ship
+// twice.
+func TestGlobDoesNotRetailARotatedFile(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "glob-rotated"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+
+	logPath := filepath.Join(dir, "app.log")
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not create %s: %v", logPath, err)
+	}
+
+	configPath := filepath.Join(dir, "config.json")
+	config := fmt.Sprintf(`{
+  "input": {
+    "files": [
+      {
+        "path": %q, "is_glob": true, "glob_interval": 1, "read_from_beginning": true,
+        "outputs": ["test-output"],
+        "injections": [{"field": "generator", "value": %q}]
+      }
+    ]
+  },
+  "output": {
+    "pubsub": [{"name": "test-output", "project": %q, "topic": %q, "auth_file": ""}]
+  }
+}`, logPath+"*", generator, integrationProject, integrationTopic)
+	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
+		t.Fatalf("could not write config: %v", err)
+	}
+
+	flingOut := startFling(t, bin, configPath, host)
+	if !waitFor(tailReadyTimeout, func() bool { return followingFile(flingOut.String(), logPath) }) {
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	var written []string
+	write := func(file *os.File, text string) {
+		t.Helper()
+		if _, err := file.WriteString(text + "\n"); err != nil {
+			t.Fatalf("write %q failed: %v", text, err)
+		}
+		written = append(written, text)
+	}
+	arrived := func(text string) bool {
+		for _, msg := range got.forGenerator(generator) {
+			if msg["message"] == text {
+				return true
+			}
+		}
+		return false
+	}
+
+	// The writer keeps its handle across the rotation, as an app that has not
+	// reopened its log yet would.
+	writer, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatalf("could not open %s: %v", logPath, err)
+	}
+	defer writer.Close()
+
+	for i := 0; i < 5; i++ {
+		write(writer, fmt.Sprintf("%s before-rotation=%d", generator, i))
+	}
+	if !waitFor(messageWaitTimeout, func() bool { return arrived(written[len(written)-1]) }) {
+		t.Fatalf("pre-rotation lines never arrived\nfling output (tail):\n%s", lastLines(flingOut.String(), 40))
+	}
+
+	rotated := logPath + ".1"
+	if err := os.Rename(logPath, rotated); err != nil {
+		t.Fatalf("could not rotate: %v", err)
+	}
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not recreate %s: %v", logPath, err)
+	}
+
+	// Two rescans after the rename: the watcher has certainly seen app.log.1.
+	checksBefore := strings.Count(flingOut.String(), globCheckLog)
+	if !waitFor(globDiscoverTimeout, func() bool {
+		return strings.Count(flingOut.String(), globCheckLog) >= checksBefore+2
+	}) {
+		t.Fatalf("glob watcher did not rescan twice within %s\nfling output (tail):\n%s",
+			globDiscoverTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	write(writer, fmt.Sprintf("%s late-to-rotated", generator))
+	fresh, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatalf("could not open new %s: %v", logPath, err)
+	}
+	write(fresh, fmt.Sprintf("%s after-rotation", generator))
+	fresh.Close()
+
+	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= len(written) }) {
+		t.Fatalf("got %d of %d lines within %s\nfling output (tail):\n%s",
+			got.counts()[generator], len(written), messageWaitTimeout, lastLines(flingOut.String(), 40))
+	}
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	seen := make(map[string]int, len(written))
+	for _, msg := range got.forGenerator(generator) {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	for _, text := range written {
+		if seen[text] != 1 {
+			t.Errorf("%q arrived %d times, want exactly once", text, seen[text])
+		}
+	}
+	if len(seen) != len(written) {
+		t.Errorf("got %d distinct lines, want %d", len(seen), len(written))
+	}
+}

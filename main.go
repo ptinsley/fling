@@ -844,7 +844,7 @@ func handleInFiles(files []FlingInFile, outputs *router, life *lifecycle) {
 				fileInGlobWatcher(file, outputs, life)
 			}(file)
 		} else {
-			startFileWorker(file, outputs, life)
+			startFileWorker(file, outputs, life, nil)
 		}
 	}
 }
@@ -858,6 +858,7 @@ func fileInGlobWatcher(file FlingInFile, outputs *router, life *lifecycle) {
 	}
 	watchedPaths := make(map[string]bool)
 	var globPattern = file.Path
+	registry := newFileRegistry()
 
 	for {
 		log.WithFields(log.Fields{
@@ -870,7 +871,18 @@ func fileInGlobWatcher(file FlingInFile, outputs *router, life *lifecycle) {
 
 			if _, exists := watchedPaths[file.Path]; !exists {
 				watchedPaths[file.Path] = true
-				startFileWorker(file, outputs, life)
+
+				// A name a tailer here already holds is a file rotated to a
+				// name the pattern also matches. That tailer is draining it;
+				// it is marked watched so it is not picked up once the drain
+				// ends either, since its content has shipped.
+				if registry.owns(file.Path) {
+					log.WithFields(log.Fields{"path": file.Path}).Debug("Glob matched a file already being read under another name, skipping")
+
+					continue
+				}
+
+				startFileWorker(file, outputs, life, registry)
 			}
 		}
 
@@ -883,22 +895,24 @@ func fileInGlobWatcher(file FlingInFile, outputs *router, life *lifecycle) {
 
 }
 
-func startFileWorker(file FlingInFile, outputs *router, life *lifecycle) {
+// startFileWorker - registry is shared by the workers of one glob input, and nil
+// for a single file.
+func startFileWorker(file FlingInFile, outputs *router, life *lifecycle, registry *fileRegistry) {
 	log.WithFields(log.Fields{
 		"path": file.Path,
 	}).Info("Adding tail for file")
 	life.inputs.Add(1)
 	go func() {
 		defer life.inputs.Done()
-		fileInWorker(file, outputs, life.ctx)
+		fileInWorker(file, outputs, life.ctx, registry)
 	}()
 }
 
 // fileInWorker - tails one path until ctx is done, then delivers what is already
 // written, flushes what is still assembling, and returns. If shutdown aborts it
 // first, it abandons the rest and returns at once.
-func fileInWorker(file FlingInFile, outputs *router, ctx context.Context) {
-	t := newTailer(file.Path, file.ReadFromBeginning)
+func fileInWorker(file FlingInFile, outputs *router, ctx context.Context, registry *fileRegistry) {
+	t := newTailer(file.Path, file.ReadFromBeginning, registry)
 	shutdown := ctx.Done()
 
 	log.Info("tailed log")

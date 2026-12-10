@@ -948,3 +948,51 @@ func TestTailerFinishDoesNotTreatAReadErrorAsEOF(t *testing.T) {
 		t.Errorf("read error logged %d times, want once", n)
 	}
 }
+
+// A glob watcher asks the registry before starting a tailer on a newly matched
+// path. A file rotated to a name the glob matches must read as owned for as
+// long as the tailer that followed it is still draining it, and as free once
+// that tailer has retired it.
+func TestTailerRegistryOwnsAFileWhileItDrains(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	const drain = 300 * time.Millisecond
+	registry := newFileRegistry()
+	tl := startRegisteredTailer(path, true, testPollInterval, drain, registry)
+	t.Cleanup(tl.Stop)
+
+	appendFile(t, path, "old\n")
+	old := expectLines(t, tl, "old")[0].Source
+	if !registry.owns(path) {
+		t.Fatal("registry does not own the file being followed")
+	}
+
+	rotated := path + ".1"
+	if err := os.Rename(path, rotated); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "new\n")
+	expectLines(t, tl, "new")
+
+	if !registry.owns(rotated) {
+		t.Error("registry does not own the rotated file while it is draining")
+	}
+	if !registry.owns(path) {
+		t.Error("registry does not own the new file at the path")
+	}
+
+	expectEnd(t, tl, old)
+	if registry.owns(rotated) {
+		t.Error("registry still owns the rotated file after it was retired")
+	}
+}
+
+func TestFileRegistryNilIsANoOp(t *testing.T) {
+	var registry *fileRegistry
+	registry.add(&followedFile{})
+	registry.remove(&followedFile{})
+	if registry.owns(t.TempDir()) {
+		t.Error("nil registry owns something")
+	}
+}

@@ -1481,7 +1481,7 @@ func TestShutdownAbortsAnInputBlockedOnAFullOutput(t *testing.T) {
 	out := make(chan FlingEvent, 1)
 	channels := map[string]interface{}{"out": out}
 	file := FlingInFile{Path: path, ReadFromBeginning: true, Outputs: []string{"out"}}
-	startFileWorker(file, life.router(channels), life)
+	startFileWorker(file, life.router(channels), life, nil)
 
 	// A stalled output: it takes nothing until every input is gone, so the
 	// worker is certain to be blocked on the channel when the deadline passes.

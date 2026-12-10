@@ -127,6 +127,10 @@ type tailer struct {
 	stopOnce   sync.Once
 	finishOnce sync.Once
 
+	// registry - where this tailer records the files it holds open, so a glob
+	// watcher sharing it can tell a rotated name from a new file. May be nil.
+	registry *fileRegistry
+
 	// firstOpenAttempted - closed once the first attempt to open the path has
 	// completed, whether or not it succeeded. Only tests wait on it.
 	firstOpenAttempted chan struct{}
@@ -154,12 +158,17 @@ type tailer struct {
 // the end, so content present when fling started is skipped; every later open -
 // a rotated-in file, or a path that did not exist yet - reads from the start,
 // since all of that content is new.
-func newTailer(path string, fromStart bool) *tailer {
-	return startTailer(path, fromStart, tailPollInterval, tailDrainWindow)
+func newTailer(path string, fromStart bool, registry *fileRegistry) *tailer {
+	return startRegisteredTailer(path, fromStart, tailPollInterval, tailDrainWindow, registry)
 }
 
 func startTailer(path string, fromStart bool, pollInterval, drainWindow time.Duration) *tailer {
+	return startRegisteredTailer(path, fromStart, pollInterval, drainWindow, nil)
+}
+
+func startRegisteredTailer(path string, fromStart bool, pollInterval, drainWindow time.Duration, registry *fileRegistry) *tailer {
 	t := &tailer{
+		registry:     registry,
 		Lines:        make(chan *tailLine),
 		path:         path,
 		fromStart:    fromStart,
@@ -416,6 +425,7 @@ func (t *tailer) open() error {
 		consumed: offset,
 	}
 	t.nextSource++
+	t.registry.add(t.current)
 	log.WithFields(log.Fields{"path": t.path}).Info("Following file")
 
 	return nil
@@ -620,6 +630,7 @@ func (f *followedFile) resetPartial() {
 // if any, is sent - nothing will complete it now - followed by the End marker.
 func (t *tailer) retire(f *followedFile) bool {
 	defer f.file.Close()
+	defer t.registry.remove(f)
 
 	if text, ok := f.takePartial(); ok {
 		if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
@@ -647,10 +658,66 @@ func (t *tailer) flushPartials() {
 func (t *tailer) closeAll() {
 	if t.current != nil {
 		t.current.file.Close()
+		t.registry.remove(t.current)
 	}
 	for _, f := range t.draining {
 		f.file.Close()
+		t.registry.remove(f)
 	}
+}
+
+// fileRegistry - the files a group of tailers holds open, current and draining.
+// A glob watcher shares one with the tailers it starts: after app.log is
+// rotated to app.log.1, a pattern like app.log* matches app.log.1 as a new
+// path, but the tailer that followed app.log is still draining that very file,
+// and a second tailer on it would ship its content twice. Every method is a
+// no-op on nil.
+type fileRegistry struct {
+	mu    sync.Mutex
+	files map[*followedFile]os.FileInfo
+}
+
+func newFileRegistry() *fileRegistry {
+	return &fileRegistry{files: map[*followedFile]os.FileInfo{}}
+}
+
+func (r *fileRegistry) add(f *followedFile) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.files[f] = f.info
+}
+
+func (r *fileRegistry) remove(f *followedFile) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.files, f)
+}
+
+// owns reports whether a tailer in the group already holds the file at path.
+func (r *fileRegistry) owns(path string) bool {
+	if r == nil {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, held := range r.files {
+		if os.SameFile(held, info) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // send hands line to the consumer, returning false once stopped. While the
