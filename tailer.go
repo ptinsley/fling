@@ -188,6 +188,7 @@ func (t *tailer) run() {
 		// idle - no file has more to read right now, so sleep before the next
 		// pass. allAtEOF - and none of them is failing to read either.
 		idle, allAtEOF := true, true
+		currentAtEOF := false
 
 		if t.current != nil {
 			res, ok := t.read(t.current)
@@ -196,6 +197,7 @@ func (t *tailer) run() {
 			}
 			idle = idle && res != readBatchFull
 			allAtEOF = allAtEOF && res == readAtEOF
+			currentAtEOF = res == readAtEOF
 		}
 
 		kept := t.draining[:0]
@@ -208,6 +210,7 @@ func (t *tailer) run() {
 			allAtEOF = allAtEOF && res == readAtEOF
 
 			if res == readAtEOF && time.Since(f.lastRead) >= t.drainWindow {
+				log.WithFields(log.Fields{"path": t.path}).Info("Finished draining rotated file")
 				if !t.retire(f) {
 					return
 				}
@@ -230,7 +233,9 @@ func (t *tailer) run() {
 		}
 
 		if t.current != nil {
-			t.checkCurrent()
+			if !t.checkCurrent(currentAtEOF) {
+				return
+			}
 		}
 	}
 }
@@ -315,8 +320,10 @@ func (t *tailer) open() error {
 
 // checkCurrent compares the current file with what is at the path now. A
 // rotated file moves to the draining list and the next pass opens the new one;
-// a truncated one is read again from the start.
-func (t *tailer) checkCurrent() {
+// a truncated one is read again from the start. Truncation is only looked for
+// once the file is at EOF, with nothing buffered that a rewind would discard.
+// It returns false once stopped.
+func (t *tailer) checkCurrent(atEOF bool) bool {
 	f := t.current
 
 	current, err := os.Stat(t.path)
@@ -329,7 +336,7 @@ func (t *tailer) checkCurrent() {
 			log.WithFields(log.Fields{"path": t.path, "error": err}).Warn("Couldn't check tailed path for rotation, keeping the current file")
 		}
 
-		return
+		return true
 	}
 	t.statErr = ""
 
@@ -341,27 +348,47 @@ func (t *tailer) checkCurrent() {
 		t.draining = append(t.draining, f)
 		t.current = nil
 
-		return
+		return true
 	}
 
-	// The handle's offset is at least everything read so far, and a file is
-	// never smaller than an untouched handle's offset - unless it was truncated
-	// in place (copytruncate).
-	offset, err := f.file.Seek(0, io.SeekCurrent)
-	if err != nil || current.Size() >= offset {
-		return
+	// A file is never smaller than what has been read from it - unless it was
+	// truncated in place (copytruncate).
+	if !atEOF || current.Size() >= f.consumed {
+		return true
 	}
 
+	return t.restartTruncated(f)
+}
+
+// restartTruncated reads a truncated file again from the start. What was there
+// before has ended: its unterminated tail ships and its End follows, and the
+// new content gets a Source of its own, so a record from before cannot absorb
+// lines from after. It returns false once stopped.
+func (t *tailer) restartTruncated(f *followedFile) bool {
 	log.WithFields(log.Fields{"path": t.path}).Info("File truncated, reading from the start")
+
 	if _, err := f.file.Seek(0, io.SeekStart); err != nil {
-		// Can't rewind this handle, so reopen the path from the start.
-		f.file.Close()
+		// Can't rewind this handle: end it, and reopen the path from the start.
+		log.WithFields(log.Fields{"path": t.path, "error": err}).Warn("Couldn't rewind truncated file, reopening it")
 		t.current = nil
 
-		return
+		return t.retire(f)
 	}
+
+	oldSource := f.source
+	text, hasPartial := f.takePartial()
 	f.reader.Reset(f.file)
-	f.partial = f.partial[:0]
+	f.consumed = 0
+	f.readErr = ""
+	f.lastRead = time.Now()
+	f.source = t.nextSource
+	t.nextSource++
+
+	if hasPartial && !t.send(&tailLine{Text: text, Time: time.Now(), Source: oldSource}) {
+		return false
+	}
+
+	return t.send(&tailLine{Time: time.Now(), Source: oldSource, End: true})
 }
 
 // read sends up to tailReadBatch lines from f. An unterminated tail is held
@@ -450,8 +477,8 @@ func (f *followedFile) resetPartial() {
 	f.partial = f.partial[:0]
 }
 
-// retire ends a drained file: its unterminated final line, if any, is sent -
-// nothing will complete it now - followed by the End marker.
+// retire ends a file that will not be read again: its unterminated final line,
+// if any, is sent - nothing will complete it now - followed by the End marker.
 func (t *tailer) retire(f *followedFile) bool {
 	defer f.file.Close()
 
@@ -460,8 +487,6 @@ func (t *tailer) retire(f *followedFile) bool {
 			return false
 		}
 	}
-
-	log.WithFields(log.Fields{"path": t.path}).Info("Finished draining rotated file")
 
 	return t.send(&tailLine{Time: time.Now(), Source: f.source, End: true})
 }

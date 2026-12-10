@@ -445,6 +445,41 @@ func TestTailerRestartsAfterCopyTruncate(t *testing.T) {
 	expectLines(t, tl, "short")
 }
 
+// Truncation is only checked once reading has caught up, so complete lines the
+// tailer has buffered but not sent survive it. The old content then ends: its
+// unterminated tail ships, its End follows, and what is written after the
+// truncation comes under a new Source, so a multi-line record from before
+// cannot absorb lines from after.
+func TestTailerCopyTruncateLosesNoBufferedLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+
+	// More than one read batch, all small enough to sit in one buffer fill.
+	var before []string
+	for i := 0; i < tailReadBatch+100; i++ {
+		before = append(before, fmt.Sprintf("t%03d", i))
+	}
+	writeFile(t, path, strings.Join(before, "\n")+"\ncut")
+
+	tl := startTestTailer(t, path, true)
+	// Take one line, so the tailer is holding the next with the rest buffered.
+	old := expectLines(t, tl, before[0])[0].Source
+
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	expectLines(t, tl, before[1:]...)
+	if got := expectLines(t, tl, "cut")[0]; got.Source != old {
+		t.Errorf("the unterminated tail came from Source %d, want the old content's %d", got.Source, old)
+	}
+	expectEnd(t, tl, old)
+
+	appendFile(t, path, "after\n")
+	if got := expectLines(t, tl, "after")[0]; got.Source == old {
+		t.Errorf("content written after the truncation shares Source %d with the content before", old)
+	}
+}
+
 func TestTailerStopDoesNotWaitForTheConsumer(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "pending-1\npending-2\n")
