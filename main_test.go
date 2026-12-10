@@ -2,11 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/pubsub/v2"
+	gax "github.com/googleapis/gax-go/v2"
 	log "github.com/sirupsen/logrus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Timestamps handed to the aggregator. Fixed so assertions on the emitted
@@ -1322,4 +1328,82 @@ func TestSourceAggregatorsNilIsANoOp(t *testing.T) {
 	aggregators.idleFlush(time.Now(), FlingInFile{}, nil)
 	aggregators.retire(3, FlingInFile{}, nil)
 	aggregators.retireAll(FlingInFile{}, nil)
+}
+
+// --- Pub/Sub publish settings ----------------------------------------------
+
+// An outage must push back on the tail rather than drop events. The client
+// bounds each bundle - every retry included - by PublishSettings.Timeout, and the
+// generated client separately puts gax.WithTimeout(60s) on any Publish whose
+// context has no deadline. Either bound fails every in-flight message once an
+// outage outlasts it, flow control frees, and the next thousand events are
+// handed over to fail the same way.
+func TestPublisherRetriesUntilPubSubAnswers(t *testing.T) {
+	// Nothing listens here. The client dials lazily, so building it needs no
+	// server, and the emulator setting means it needs no credentials either.
+	t.Setenv("PUBSUB_EMULATOR_HOST", "127.0.0.1:1")
+
+	client, err := newPubSubClient(context.Background(), "fling-test", "")
+	if err != nil {
+		t.Fatalf("newPubSubClient: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	publisher := newPublisher(client, "fling-test-topic")
+	t.Cleanup(publisher.Stop)
+
+	settings := publisher.PublishSettings
+	if settings.Timeout != 0 {
+		t.Errorf("PublishSettings.Timeout = %s, want 0: it bounds each bundle including its retries, "+
+			"so an outage longer than that drops every event in flight", settings.Timeout)
+	}
+
+	flow := settings.FlowControlSettings
+	if flow.LimitExceededBehavior != pubsub.FlowControlBlock {
+		t.Errorf("flow control LimitExceededBehavior = %v, want FlowControlBlock so a stalled Pub/Sub "+
+			"pushes back on the tail", flow.LimitExceededBehavior)
+	}
+	if flow.MaxOutstandingMessages != pubSubMaxOutstandingMessages {
+		t.Errorf("flow control MaxOutstandingMessages = %d, want %d",
+			flow.MaxOutstandingMessages, pubSubMaxOutstandingMessages)
+	}
+	if flow.MaxOutstandingBytes != pubSubMaxOutstandingBytes {
+		t.Errorf("flow control MaxOutstandingBytes = %d, want %d",
+			flow.MaxOutstandingBytes, pubSubMaxOutstandingBytes)
+	}
+
+	// Run the options the publisher's RPC is made with through gax itself, so
+	// the assertion is on the deadline a real Publish would get rather than on
+	// how the options happen to be spelled.
+	callOptions := client.TopicAdminClient.CallOptions.Publish
+	invokeErr := gax.Invoke(context.Background(), func(ctx context.Context, _ gax.CallSettings) error {
+		if deadline, ok := ctx.Deadline(); ok {
+			return fmt.Errorf("the Publish RPC runs under a deadline %s away", time.Until(deadline).Round(time.Second))
+		}
+
+		return nil
+	}, callOptions...)
+	if invokeErr != nil {
+		t.Errorf("%v, want none: retries of a retryable error would stop when it expires", invokeErr)
+	}
+
+	var resolved gax.CallSettings
+	for _, option := range callOptions {
+		option.Resolve(&resolved)
+	}
+	if resolved.Retry == nil {
+		t.Fatal("Publish has no retryer, so a transient error would drop the event")
+	}
+	for code, wantRetry := range map[codes.Code]bool{
+		codes.Unavailable:       true,
+		codes.DeadlineExceeded:  true,
+		codes.ResourceExhausted: true,
+		codes.PermissionDenied:  false,
+		codes.NotFound:          false,
+		codes.InvalidArgument:   false,
+	} {
+		if _, retried := resolved.Retry().Retry(status.Error(code, "test")); retried != wantRetry {
+			t.Errorf("Publish retries %v = %t, want %t", code, retried, wantRetry)
+		}
+	}
 }

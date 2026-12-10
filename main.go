@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"cloud.google.com/go/pubsub/v2"
+	vkit "cloud.google.com/go/pubsub/v2/apiv1"
 	"github.com/alecthomas/kingpin/v2"
+	gax "github.com/googleapis/gax-go/v2"
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/api/option"
 )
@@ -559,21 +561,42 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 	}
 }
 
+// newPubSubClient - a client whose Publish RPC retries retryable errors until
+// they succeed. The generated client gives every Publish whose context has no
+// deadline a 60s gax.WithTimeout covering all of its attempts; appending a zero
+// timeout here, after the defaults, removes it. Which codes are retried is left
+// at the client's defaults: Unavailable, DeadlineExceeded, ResourceExhausted and
+// the like retry with backoff, while PermissionDenied, NotFound and
+// InvalidArgument fail at once.
 func newPubSubClient(ctx context.Context, project string, authfile string) (*pubsub.Client, error) {
-	if authfile == "" {
-		return pubsub.NewClient(ctx, project)
+	config := &pubsub.ClientConfig{
+		TopicAdminCallOptions: &vkit.TopicAdminCallOptions{
+			Publish: []gax.CallOption{gax.WithTimeout(0)},
+		},
 	}
 
-	return pubsub.NewClient(ctx, project, option.WithCredentialsFile(authfile))
+	var opts []option.ClientOption
+	if authfile != "" {
+		opts = append(opts, option.WithCredentialsFile(authfile))
+	}
+
+	return pubsub.NewClientWithConfig(ctx, project, config, opts...)
 }
 
 // newPublisher - batch and publish asynchronously. Waiting on each result capped
 // fling at one round trip per message - tens a second - so a busy file backed
-// up, blocked the tailer and shipped late. Flow control blocks rather than the
-// library's default of ignoring the limit, so a slow or unreachable Pub/Sub
-// pushes back on the tail instead of growing memory without bound.
+// up, blocked the tailer and shipped late.
+//
+// A slow or unreachable Pub/Sub pushes back on the tail instead of dropping
+// events or growing memory without bound. Retryable failures retry until they
+// succeed: Timeout 0 leaves each bundle without a deadline, and newPubSubClient
+// removes the RPC's own. Until they succeed their messages hold flow control,
+// which blocks rather than the library's default of ignoring the limit, so
+// Publish blocks, the output channel fills, and the file worker stops reading.
+// Only a non-retryable error fails a message, and logPublishResults logs it.
 func newPublisher(client *pubsub.Client, topicName string) *pubsub.Publisher {
 	publisher := client.Publisher(topicName)
+	publisher.PublishSettings.Timeout = 0
 	publisher.PublishSettings.FlowControlSettings = pubsub.FlowControlSettings{
 		MaxOutstandingMessages: pubSubMaxOutstandingMessages,
 		MaxOutstandingBytes:    pubSubMaxOutstandingBytes,
@@ -584,7 +607,8 @@ func newPublisher(client *pubsub.Client, topicName string) *pubsub.Publisher {
 }
 
 // logPublishResults - report each publish as it settles. The client retries
-// retryable errors itself, so an error here is final and the event is lost.
+// retryable errors until they succeed, so an error here is a non-retryable one
+// (PermissionDenied, NotFound, ...) and the event is lost.
 func logPublishResults(ctx context.Context, results <-chan *pubsub.PublishResult) {
 	for result := range results {
 		id, err := result.Get(ctx)
