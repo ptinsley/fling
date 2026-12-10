@@ -7,10 +7,13 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"cloud.google.com/go/pubsub/v2"
@@ -20,17 +23,19 @@ import (
 )
 
 var (
-	configFile  = kingpin.Flag("config", "Configuration file").Required().Short('c').String()
-	debugFlag   = kingpin.Flag("debug", "Enable Debug Logging").Short('d').Bool()
-	inotifyFlag = kingpin.Flag("inotify", "Deprecated and ignored: files are always polled").Short('i').Bool()
-	version     = "master" //overridden by build system, master as default
+	configFile      = kingpin.Flag("config", "Configuration file").Required().Short('c').String()
+	debugFlag       = kingpin.Flag("debug", "Enable Debug Logging").Short('d').Bool()
+	inotifyFlag     = kingpin.Flag("inotify", "Deprecated and ignored: files are always polled").Short('i').Bool()
+	shutdownTimeout = kingpin.Flag("shutdown-timeout",
+		"How long to spend shipping what is already written after SIGTERM or SIGINT before exiting").
+		Default("10s").Duration()
+	version = "master" //overridden by build system, master as default
 )
 
 /*
 Todo:
 - lots of error handling
 - config param defaults
-- add signal handler support
 */
 
 // FlingEvent - struct to hold events and any further tracking fields needed
@@ -226,17 +231,82 @@ func main() {
 		os.Exit(-1)
 	}
 
-	//var outputs map[string]interface{}
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stopSignals()
+	life := &lifecycle{ctx: ctx}
+
 	//start up go routines for any outputs
-	outputChannels := handleOutputs(config.Output)
+	outputChannels := handleOutputs(config.Output, life)
 
 	//start up go routines for any rotations requested
 	handleRotations(config.Rotations)
 
 	//setup handlers for all of the files to be watched
-	handleInputs(config.Input, outputChannels)
+	handleInputs(config.Input, outputChannels, life)
 
-	select {} //Take a big nap FIXME: add signal handlers down the road
+	<-ctx.Done()
+	// Restore default signal handling, so a second signal kills fling at once
+	// if the drain below is taking too long for whoever is waiting.
+	stopSignals()
+
+	if !life.shutdown(outputChannels, *shutdownTimeout) {
+		os.Exit(1)
+	}
+	log.Info("Shutdown complete")
+}
+
+// lifecycle - what shutdown needs to stop fling in order. Inputs are told to
+// finish when ctx is done; outputs run until their channels are closed, which
+// can only happen once every input has stopped sending to them.
+type lifecycle struct {
+	ctx     context.Context
+	inputs  sync.WaitGroup
+	outputs sync.WaitGroup
+}
+
+// shutdown ships what is already written and exits the workers in order: every
+// input delivers its files to EOF and flushes assembling records, then each
+// output drains its channel and flushes its client. It reports whether that all
+// finished within timeout.
+func (l *lifecycle) shutdown(outputChannels map[string]interface{}, timeout time.Duration) bool {
+	log.WithFields(log.Fields{"timeout": timeout}).Info("Shutting down: shipping what is already written")
+	deadline := time.After(timeout)
+
+	if !waitOrDeadline(&l.inputs, deadline) {
+		// Inputs may still send, so the output channels cannot be closed.
+		log.WithFields(log.Fields{"timeout": timeout}).Error("Inputs did not finish before the shutdown timeout; unshipped lines are lost")
+
+		return false
+	}
+
+	for _, channel := range outputChannels {
+		if c, ok := channel.(chan FlingEvent); ok {
+			close(c)
+		}
+	}
+
+	if !waitOrDeadline(&l.outputs, deadline) {
+		log.WithFields(log.Fields{"timeout": timeout}).Error("Outputs did not flush before the shutdown timeout; queued events are lost")
+
+		return false
+	}
+
+	return true
+}
+
+func waitOrDeadline(wg *sync.WaitGroup, deadline <-chan time.Time) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-deadline:
+		return false
+	}
 }
 
 func loadConfig(path string) (FlingConfig, error) {
@@ -269,20 +339,20 @@ func validateConfig(config FlingConfig) error {
 	return nil
 }
 
-func handleInputs(input FlingInput, outputChannels map[string]interface{}) {
-	handleInFiles(input.Files, outputChannels)
+func handleInputs(input FlingInput, outputChannels map[string]interface{}, life *lifecycle) {
+	handleInFiles(input.Files, outputChannels, life)
 	//handleInPubSub(input.PubSubs, outputChannels)
 }
 
-func handleOutputs(outputs FlingOutput) map[string]interface{} {
+func handleOutputs(outputs FlingOutput, life *lifecycle) map[string]interface{} {
 	var channels map[string]interface{}
 	channels = make(map[string]interface{})
 
-	for k, v := range handleOutPubSubs(outputs.PubSubs) {
+	for k, v := range handleOutPubSubs(outputs.PubSubs, life) {
 		channels[k] = v
 	}
 
-	for k, v := range handleOutLoggers(outputs.Loggers) {
+	for k, v := range handleOutLoggers(outputs.Loggers, life) {
 		channels[k] = v
 	}
 	/*
@@ -379,22 +449,25 @@ func outputBigQueryWorker(output FlingOutBigQuery, channel chan FlingEvent) {
 	}
 }
 
-func handleOutLoggers(outputs []FlingOutLogger) map[string]interface{} {
+func handleOutLoggers(outputs []FlingOutLogger, life *lifecycle) map[string]interface{} {
 	var channels map[string]interface{}
 	channels = make(map[string]interface{})
 
 	for _, output := range outputs {
 		channels[output.Name] = make(chan FlingEvent, 1000)
-		go outputLoggerWorker(output.Name, output.IsEnabled, channels[output.Name].(chan FlingEvent))
+		life.outputs.Add(1)
+		go func(name string, isEnabled bool, channel chan FlingEvent) {
+			defer life.outputs.Done()
+			outputLoggerWorker(name, isEnabled, channel)
+		}(output.Name, output.IsEnabled, channels[output.Name].(chan FlingEvent))
 	}
 
 	return channels
 }
 
+// outputLoggerWorker - runs until its channel is closed on shutdown
 func outputLoggerWorker(name string, isEnabled bool, channel chan FlingEvent) {
-	for {
-		event := <-channel
-
+	for event := range channel {
 		if isEnabled {
 			log.WithFields(log.Fields{
 				"OutputName": name,
@@ -404,13 +477,17 @@ func outputLoggerWorker(name string, isEnabled bool, channel chan FlingEvent) {
 	}
 }
 
-func handleOutPubSubs(outputs []FlingOutPubSub) map[string]interface{} {
+func handleOutPubSubs(outputs []FlingOutPubSub, life *lifecycle) map[string]interface{} {
 	var channels map[string]interface{}
 	channels = make(map[string]interface{})
 
 	for _, output := range outputs {
 		channels[output.Name] = make(chan FlingEvent, 1000)
-		go pubSubOutWorker(output.Project, output.Topic, output.AuthFile, channels[output.Name].(chan FlingEvent))
+		life.outputs.Add(1)
+		go func(output FlingOutPubSub, channel chan FlingEvent) {
+			defer life.outputs.Done()
+			pubSubOutWorker(output.Project, output.Topic, output.AuthFile, channel)
+		}(output, channels[output.Name].(chan FlingEvent))
 	}
 
 	return channels
@@ -457,14 +534,30 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 		MaxOutstandingBytes:    pubSubMaxOutstandingBytes,
 		LimitExceededBehavior:  pubsub.FlowControlBlock,
 	}
-	defer publisher.Stop()
 
 	results := make(chan *pubsub.PublishResult, pubSubMaxOutstandingMessages)
-	go logPublishResults(ctx, results)
+	resultsDone := make(chan struct{})
+	go func() {
+		defer close(resultsDone)
+		logPublishResults(ctx, results)
+	}()
 
-	//send hello message to topic to keep track of what clients, versions etc.. are sending in data
-	// Run this in a go routine to avoid a race condition with inputs filling the channel
-	go createPubSubInitMsg(topicName, channel)
+	// Runs once the channel is closed on shutdown: Stop sends whatever is
+	// still batched and waits for it, then every result is settled and
+	// logged before the worker reports itself done.
+	defer func() {
+		publisher.Stop()
+		close(results)
+		<-resultsDone
+	}()
+
+	//send hello message to topic to keep track of what clients, versions etc.. are sending in data.
+	// Published directly rather than through the channel, which inputs may
+	// already be filling and which is closed on shutdown.
+	if initMessage, err := json.Marshal(pubSubInitEntry(topicName)); err == nil {
+		results <- publisher.Publish(ctx, &pubsub.Message{Data: initMessage})
+		log.WithFields(log.Fields{"topic": topicName}).Info("PubSub Init message queued")
+	}
 
 	for event := range channel {
 		message, marshalErr := json.Marshal(event.JSON)
@@ -528,7 +621,7 @@ func handleElasticTemplate(config FlingOutElastic) {
 
 }
 
-func createPubSubInitMsg(topicName string, channel chan FlingEvent) {
+func pubSubInitEntry(topicName string) map[string]interface{} {
 	var logEntry map[string]interface{}
 	logEntry = make(map[string]interface{})
 	hostname, _ := os.Hostname()
@@ -539,22 +632,27 @@ func createPubSubInitMsg(topicName string, channel chan FlingEvent) {
 	logEntry["@timestamp"] = get3339Time()
 	logEntry["message"] = "Starting up Fling PubSub Output"
 
-	channel <- FlingEvent{JSON: logEntry}
-	log.WithFields(log.Fields{"topic": topicName}).Info("PubSub Init message queued")
+	return logEntry
 }
 
-func handleInFiles(files []FlingInFile, outputs map[string]interface{}) {
+func handleInFiles(files []FlingInFile, outputs map[string]interface{}, life *lifecycle) {
 	for _, file := range files {
 		if file.IsGlob {
-			go fileInGlobWatcher(file, outputs)
-
+			life.inputs.Add(1)
+			go func(file FlingInFile) {
+				defer life.inputs.Done()
+				fileInGlobWatcher(file, outputs, life)
+			}(file)
 		} else {
-			startFileWorker(file, outputs)
+			startFileWorker(file, outputs, life)
 		}
 	}
 }
 
-func fileInGlobWatcher(file FlingInFile, outputs map[string]interface{}) {
+// fileInGlobWatcher - starts a worker for each new match until shutdown. It holds
+// its own place in life.inputs while starting them, so a worker's Add always
+// lands while the count is above zero.
+func fileInGlobWatcher(file FlingInFile, outputs map[string]interface{}, life *lifecycle) {
 	if file.GlobInterval == 0 {
 		file.GlobInterval = 30
 	}
@@ -572,24 +670,35 @@ func fileInGlobWatcher(file FlingInFile, outputs map[string]interface{}) {
 
 			if _, exists := watchedPaths[file.Path]; !exists {
 				watchedPaths[file.Path] = true
-				startFileWorker(file, outputs)
+				startFileWorker(file, outputs, life)
 			}
 		}
 
-		time.Sleep(time.Duration(file.GlobInterval) * time.Second)
+		select {
+		case <-time.After(time.Duration(file.GlobInterval) * time.Second):
+		case <-life.ctx.Done():
+			return
+		}
 	}
 
 }
 
-func startFileWorker(file FlingInFile, outputs map[string]interface{}) {
+func startFileWorker(file FlingInFile, outputs map[string]interface{}, life *lifecycle) {
 	log.WithFields(log.Fields{
 		"path": file.Path,
 	}).Info("Adding tail for file")
-	go fileInWorker(file, outputs)
+	life.inputs.Add(1)
+	go func() {
+		defer life.inputs.Done()
+		fileInWorker(file, outputs, life.ctx)
+	}()
 }
 
-func fileInWorker(file FlingInFile, outputs map[string]interface{}) {
+// fileInWorker - tails one path until ctx is done, then delivers what is already
+// written, flushes what is still assembling, and returns.
+func fileInWorker(file FlingInFile, outputs map[string]interface{}, ctx context.Context) {
 	t := newTailer(file.Path, file.ReadFromBeginning)
+	shutdown := ctx.Done()
 
 	log.Info("tailed log")
 
@@ -606,13 +715,19 @@ func fileInWorker(file FlingInFile, outputs map[string]interface{}) {
 
 	for {
 		select {
+		case <-shutdown:
+			// Finish rather than Stop: deliver everything written so far,
+			// then Lines closes and the case below returns.
+			t.Finish()
+			shutdown = nil
 		case line, ok := <-t.Lines:
 			if !ok {
-				// The tailer only closes Lines once stopped, and nothing stops
-				// it, so this is a bug - but flush rather than lose the records
-				// that were assembling.
+				// Anything still assembling was cut short by the shutdown, not
+				// completed by its own delimiter.
 				aggregators.retireAll(file, outputs)
-				log.WithFields(log.Fields{"path": file.Path}).Error("Tailer exited unexpectedly")
+				if ctx.Err() == nil {
+					log.WithFields(log.Fields{"path": file.Path}).Error("Tailer exited unexpectedly")
+				}
 
 				return
 			}
@@ -739,8 +854,8 @@ func dispatchLine(line *tailLine, aggregator *multilineAggregator, file FlingInF
 	}
 }
 
-// flushPartialAndDispatch - emit a record cut short by a tail teardown, if one was
-// still assembling
+// flushPartialAndDispatch - emit a record cut short by shutdown or by its file
+// finishing a drain, if one was still assembling
 func flushPartialAndDispatch(aggregator *multilineAggregator, file FlingInFile, outputs map[string]interface{}) {
 	if aggregator == nil {
 		return
@@ -1054,8 +1169,9 @@ func (a *multilineAggregator) idleFlush(now time.Time) (aggregatedEvent, bool) {
 }
 
 // flushPartial emits the buffered record because something other than its own
-// delimiter cut it short - currently a tail teardown. Marked truncated so a
-// severed record is never mistaken for a complete one.
+// delimiter cut it short - shutdown, or a rotated file finishing its drain
+// mid-record. Marked truncated so a severed record is never mistaken for a
+// complete one.
 func (a *multilineAggregator) flushPartial() (aggregatedEvent, bool) {
 	event, ok := a.flush()
 	if ok {

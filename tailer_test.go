@@ -379,3 +379,45 @@ func TestTailerStopDoesNotWaitForTheConsumer(t *testing.T) {
 		// Drains to closed; ranging proves Lines was closed.
 	}
 }
+
+// On shutdown everything already written must ship: the rest of the current
+// file, the rest of any rotated file still draining, and unterminated final
+// lines, which nothing will complete once fling exits. Then Lines closes.
+func TestTailerFinishDeliversEverythingWrittenThenCloses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	tl := startTestTailer(t, path, true)
+
+	lateWriter, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lateWriter.Close()
+
+	appendFile(t, path, "old-1\n")
+	expectLines(t, tl, "old-1")
+	if err := os.Rename(path, path+".0"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "new-1\n")
+	expectLines(t, tl, "new-1")
+
+	// Unread lines and an unterminated tail in both files, then shutdown.
+	if _, err := lateWriter.WriteString("old-2\nold-partial"); err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, path, "new-2\nnew-partial")
+	tl.Finish()
+
+	expectLinesUnordered(t, tl, "old-2", "old-partial", "new-2", "new-partial")
+
+	select {
+	case line, ok := <-tl.Lines:
+		if ok {
+			t.Fatalf("got %+v after everything was delivered, want Lines closed", line)
+		}
+	case <-time.After(testLineTimeout):
+		t.Fatalf("Lines still open %s after Finish delivered everything", testLineTimeout)
+	}
+}

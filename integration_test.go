@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -639,6 +640,14 @@ func startSubscriber(t *testing.T, launcher string) (host string, got *collector
 func startFling(t *testing.T, bin, configPath, host string, extraArgs ...string) *safeBuffer {
 	t.Helper()
 
+	out, _ := startFlingProcess(t, bin, configPath, host, extraArgs...)
+	return out
+}
+
+// startFlingProcess is startFling for tests that signal or wait on the process.
+func startFlingProcess(t *testing.T, bin, configPath, host string, extraArgs ...string) (*safeBuffer, *exec.Cmd) {
+	t.Helper()
+
 	out := &safeBuffer{}
 	fling := exec.Command(bin, append([]string{"-c", configPath, "-d"}, extraArgs...)...)
 	fling.Env = append(os.Environ(), "PUBSUB_EMULATOR_HOST="+host)
@@ -648,12 +657,12 @@ func startFling(t *testing.T, bin, configPath, host string, extraArgs ...string)
 		t.Fatalf("could not start fling: %v", err)
 	}
 	t.Cleanup(func() {
-		if fling.Process != nil {
+		if fling.Process != nil && fling.ProcessState == nil {
 			_ = fling.Process.Kill()
 			_ = fling.Wait()
 		}
 	})
-	return out
+	return out, fling
 }
 
 func TestPubSubIntegration(t *testing.T) {
@@ -1196,5 +1205,130 @@ func TestPublishThroughput(t *testing.T) {
 	}
 	if missing > 0 || duplicated > 0 {
 		t.Errorf("%d missing and %d duplicated of %d lines", missing, duplicated, throughputLines)
+	}
+}
+
+// --- Shutdown ----------------------------------------------------------------
+
+const (
+	// shutdownBacklog is written just before SIGTERM, past the 1000-event output
+	// channel, so most of it is still in the file or queued when the signal
+	// lands. All of it was written before the signal, so all of it must ship.
+	shutdownBacklog = 1500
+	// shutdownExitTimeout bounds how long fling may take to exit after SIGTERM.
+	// Comfortably above the backlog's publish time and below fling's own
+	// default --shutdown-timeout, so an exit forced by that deadline still
+	// shows up here as a short count rather than a pass.
+	shutdownExitTimeout = 8 * time.Second
+	// The multiline record's idle timeout is far beyond the test, so only the
+	// shutdown flush can emit it.
+	shutdownMultilineTimeoutMS = 600000
+)
+
+// TestGracefulShutdown sends SIGTERM - what Kubernetes and process supervisors send on every
+// deploy and restart - with a backlog unshipped and a multi-line record still
+// assembling, and asserts fling ships all of it and exits cleanly.
+func TestGracefulShutdown(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+
+	plainPath := filepath.Join(dir, "plain.log")
+	multiPath := filepath.Join(dir, "multi.log")
+	for _, path := range []string{plainPath, multiPath} {
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatalf("could not create %s: %v", path, err)
+		}
+	}
+
+	configPath := filepath.Join(dir, "config.json")
+	config := fmt.Sprintf(`{
+  "input": {
+    "files": [
+      {
+        "path": %q, "read_from_beginning": true, "outputs": ["test-output"],
+        "injections": [{"field": "generator", "value": "shutdown-plain"}]
+      },
+      {
+        "path": %q, "read_from_beginning": true, "outputs": ["test-output"],
+        "multiline": {"start_pattern": "^START", "mode": "halt_before", "timeout_ms": %d},
+        "injections": [{"field": "generator", "value": "shutdown-multiline"}]
+      }
+    ]
+  },
+  "output": {
+    "pubsub": [{"name": "test-output", "project": %q, "topic": %q, "auth_file": ""}]
+  }
+}`, plainPath, multiPath, shutdownMultilineTimeoutMS, integrationProject, integrationTopic)
+	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
+		t.Fatalf("could not write config: %v", err)
+	}
+
+	flingOut, fling := startFlingProcess(t, bin, configPath, host)
+	for _, path := range []string{plainPath, multiPath} {
+		if !waitFor(tailReadyTimeout, func() bool { return strings.Contains(flingOut.String(), path) }) {
+			t.Fatalf("fling never reported tailing %s within %s\nfling output (tail):\n%s",
+				path, tailReadyTimeout, lastLines(flingOut.String(), 40))
+		}
+	}
+
+	// Prove the publish path is up before loading it, so a failure below is
+	// about shutdown and not about startup.
+	appendLines(t, plainPath, "shutdown-plain ready")
+	if !waitFor(messageWaitTimeout, func() bool { return got.counts()["shutdown-plain"] > 0 }) {
+		t.Fatalf("first line never arrived within %s\nfling output (tail):\n%s",
+			messageWaitTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	backlog := make([]string, shutdownBacklog)
+	for i := range backlog {
+		backlog[i] = fmt.Sprintf("shutdown-plain seq=%d", i)
+	}
+	appendLines(t, plainPath, backlog...)
+	appendLines(t, multiPath, "START the record in progress", "  its continuation")
+
+	if err := fling.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("could not signal fling: %v", err)
+	}
+
+	exited := make(chan error, 1)
+	go func() { exited <- fling.Wait() }()
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Errorf("fling exited with %v after SIGTERM, want a clean exit\nfling output (tail):\n%s",
+				err, lastLines(flingOut.String(), 20))
+		}
+	case <-time.After(shutdownExitTimeout):
+		t.Fatalf("fling had not exited %s after SIGTERM\nfling output (tail):\n%s",
+			shutdownExitTimeout, lastLines(flingOut.String(), 20))
+	}
+
+	// fling has exited, so everything it published is already on the
+	// subscription; this only waits for delivery to the test's receiver.
+	want := shutdownBacklog + 1
+	waitFor(messageWaitTimeout, func() bool {
+		return got.counts()["shutdown-plain"] >= want && got.counts()["shutdown-multiline"] >= 1
+	})
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	if n := got.counts()["shutdown-plain"]; n != want {
+		t.Errorf("got %d of %d plain lines written before SIGTERM\nfling output (tail):\n%s",
+			n, want, lastLines(flingOut.String(), 20))
+	}
+
+	records := got.forGenerator("shutdown-multiline")
+	if len(records) != 1 {
+		t.Fatalf("got %d multiline records, want the 1 assembling at SIGTERM", len(records))
+	}
+	if text, _ := records[0]["message"].(string); text != "START the record in progress\n  its continuation" {
+		t.Errorf("multiline record = %q, want both lines joined", text)
+	}
+	if !hasLogFlag(records[0], multilineTruncatedFlag) {
+		t.Errorf("record flushed by shutdown is missing log.flags %q; it was cut short, not completed",
+			multilineTruncatedFlag)
 	}
 }

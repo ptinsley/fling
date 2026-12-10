@@ -23,7 +23,7 @@ Fling supports two methods for authenticating to Google Cloud Pub/Sub:
 ## Usage
 
 ```
-fling -c <config.json> [-d] [-i] [--version]
+fling -c <config.json> [-d] [--shutdown-timeout=10s] [--version]
 ```
 
 | Flag | Description |
@@ -31,6 +31,7 @@ fling -c <config.json> [-d] [-i] [--version]
 | `-c`, `--config` | **(required)** Path to JSON configuration file |
 | `-d`, `--debug` | Enable debug logging |
 | `-i`, `--inotify` | Deprecated and ignored; files are always polled (see [File rotation](#file-rotation)) |
+| `--shutdown-timeout` | How long to spend shipping what is already written after SIGTERM or SIGINT (default `10s`); see [Shutdown](#shutdown) |
 | `--version` | Print version and exit |
 
 ## File rotation
@@ -51,6 +52,21 @@ Lines can still be lost in two cases a polling tailer cannot see:
   Prefer rename rotation.
 - **A rotated file written to after 5 minutes of quiet.** A writer that is silent that long
   after the rotation and then writes to the old file is not seen.
+
+## Shutdown
+
+On SIGTERM or SIGINT, fling ships what is already written before exiting: every tailed file,
+including rotated files still draining, is read to its end; records still assembling are
+flushed, flagged `multiline_truncated`; each output drains its queue; and the Pub/Sub client
+sends its last batch. fling then exits 0. If that takes longer than `--shutdown-timeout`, it
+logs what was abandoned and exits 1. A second signal exits immediately.
+
+Lines written while fling is not running are not shipped: a tail-mode input
+(`read_from_beginning: false`) starts at the end of the file.
+
+**Check your supervisor's grace period.** Kubernetes waits `terminationGracePeriodSeconds`
+(default 30 s) before SIGKILL. s6-overlay waits `S6_KILL_GRACETIME`, which defaults to only
+3000 ms, so under s6 a large backlog can be cut off whatever `--shutdown-timeout` says.
 
 ## Configuration Reference
 
@@ -120,8 +136,8 @@ Four guarantees worth relying on:
   match — which happens routinely, since fling seeks to the end of a file and so starts
   mid-record — is emitted on its own. A pattern that matches nothing therefore degrades to
   exactly the old one-event-per-line behaviour rather than losing data.
-- **A cut-short record is always marked.** Hitting `max_lines`/`max_bytes`, or having the
-  tail torn down mid-record, adds `"log.flags": ["multiline_truncated"]`. Once a limit has
+- **A cut-short record is always marked.** Hitting `max_lines`/`max_bytes`, or shutdown or a
+  rotated file finishing its drain mid-record, adds `"log.flags": ["multiline_truncated"]`. Once a limit has
   cut a record, the lines that follow are its tail rather than records of their own, so they
   keep being assembled — into further chunks that stay flagged — until that record ends. It
   ends four ways, and all four end the run of flagged chunks: its own delimiter arrives
@@ -239,13 +255,6 @@ what lands in that file varies by application.
 
 #### Known limitations
 
-- **No flush on shutdown.** `main` has no signal handling (see the Todo at the top of
-  `main.go`), so on SIGTERM anything still assembling is lost, along with events queued for
-  an output - up to 1000 per output channel, plus a batch of up to 10 ms waiting to be sent
-  to Pub/Sub. The assembly window is bounded by `timeout_ms`, but it overlaps the case you
-  most want captured: a crash record is often mid-assembly exactly when the process is being
-  killed. Keep `timeout_ms` low on sources where this matters. Fixing it properly needs a
-  shutdown path that also drains the output channels, which fling does not have yet.
 - **`is_json` with `multiline`** is allowed — the record is assembled first, then parsed as
   JSON, which covers pretty-printed JSON. But an unparseable result is dropped rather than
   degraded, so a mismatched pattern on a JSON source loses the whole record instead of one

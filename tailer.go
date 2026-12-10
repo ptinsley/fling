@@ -73,9 +73,11 @@ type tailer struct {
 	pollInterval time.Duration
 	drainWindow  time.Duration
 
-	stop     chan struct{}
-	done     chan struct{}
-	stopOnce sync.Once
+	stop       chan struct{}
+	finish     chan struct{}
+	done       chan struct{}
+	stopOnce   sync.Once
+	finishOnce sync.Once
 
 	// Owned by the run goroutine.
 	current    *followedFile
@@ -99,6 +101,7 @@ func startTailer(path string, fromStart bool, pollInterval, drainWindow time.Dur
 		pollInterval: pollInterval,
 		drainWindow:  drainWindow,
 		stop:         make(chan struct{}),
+		finish:       make(chan struct{}),
 		done:         make(chan struct{}),
 	}
 	go t.run()
@@ -111,6 +114,24 @@ func startTailer(path string, fromStart bool, pollInterval, drainWindow time.Dur
 func (t *tailer) Stop() {
 	t.stopOnce.Do(func() { close(t.stop) })
 	<-t.done
+}
+
+// Finish asks the tailer to deliver everything already written - to EOF on the
+// current file and on every rotated file still draining, unterminated final
+// lines included - and then close Lines. It does not wait; the consumer keeps
+// receiving until Lines closes. Used on shutdown, where every line written
+// before the signal should ship.
+func (t *tailer) Finish() {
+	t.finishOnce.Do(func() { close(t.finish) })
+}
+
+func (t *tailer) finishing() bool {
+	select {
+	case <-t.finish:
+		return true
+	default:
+		return false
+	}
 }
 
 func (t *tailer) run() {
@@ -160,8 +181,15 @@ func (t *tailer) run() {
 		}
 		t.draining = kept
 
-		if allAtEOF && !t.sleep() {
-			return
+		if allAtEOF {
+			if t.finishing() {
+				t.flushPartials()
+
+				return
+			}
+			if !t.sleep() {
+				return
+			}
 		}
 
 		if t.current != nil {
@@ -288,6 +316,26 @@ func (t *tailer) retire(f *followedFile) bool {
 	return t.send(&tailLine{Time: time.Now(), Source: f.source, End: true})
 }
 
+// flushPartials sends every file's unterminated final line on the way out.
+// Nothing will complete them once fling has exited.
+func (t *tailer) flushPartials() {
+	files := t.draining
+	if t.current != nil {
+		files = append([]*followedFile{t.current}, files...)
+	}
+
+	for _, f := range files {
+		if len(f.partial) == 0 {
+			continue
+		}
+		text := string(f.partial)
+		f.partial = f.partial[:0]
+		if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
+			return
+		}
+	}
+}
+
 func (t *tailer) closeAll() {
 	if t.current != nil {
 		t.current.file.Close()
@@ -312,6 +360,9 @@ func (t *tailer) sleep() bool {
 
 	select {
 	case <-timer.C:
+		return true
+	case <-t.finish:
+		// Read once more straight away rather than waiting out the poll.
 		return true
 	case <-t.stop:
 		return false
