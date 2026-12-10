@@ -364,28 +364,70 @@ func TestTailerRetiresARotatedFileOnceQuiet(t *testing.T) {
 
 // A rotated file is not retired while it still has unread lines, however long
 // ago the rotation was: quiet means nothing new to read, not time since rename.
+//
+// The backlog is put on the old file only once the new one is being followed,
+// so it is the draining read that meets it, and it is more than one read batch,
+// so that read stops short of EOF with lines still unread.
 func TestTailerDoesNotRetireARotatedFileWithABacklog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "")
 
-	tl := startTestTailer(t, path, true)
+	const drain = 500 * time.Millisecond
+	tl := startTestTailerWith(t, path, true, testPollInterval, drain)
 
-	var backlog []string
-	for i := 0; i < 20; i++ {
-		backlog = append(backlog, fmt.Sprintf("backlog-%d", i))
+	lateWriter, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
 	}
-	appendFile(t, path, strings.Join(backlog, "\n")+"\n")
-	old := expectLines(t, tl, backlog[0])[0].Source
+	defer lateWriter.Close()
+
+	appendFile(t, path, "early\n")
+	old := expectLines(t, tl, "early")[0].Source
 
 	if err := os.Rename(path, path+".0"); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, path, "")
+	writeFile(t, path, "new-1\n")
+	if got := expectLines(t, tl, "new-1")[0].Source; got == old {
+		t.Fatalf("new file shares Source %d with the old one", old)
+	}
 
-	// Hold the consumer well past the drain window, then take the rest.
-	time.Sleep(3 * testDrainWindow)
-	expectLines(t, tl, backlog[1:]...)
-	expectEnd(t, tl, old)
+	var backlog []string
+	for i := 0; i < 3*tailReadBatch; i++ {
+		backlog = append(backlog, fmt.Sprintf("backlog-%d", i))
+	}
+	if _, err := lateWriter.WriteString(strings.Join(backlog, "\n") + "\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the consumer well past the drain window, then take everything.
+	time.Sleep(3 * drain)
+
+	var got []string
+	deadline := time.After(testLineTimeout)
+	for {
+		select {
+		case line, ok := <-tl.Lines:
+			if !ok {
+				t.Fatalf("Lines closed after %d backlog lines, want %d then End", len(got), len(backlog))
+			}
+			if line.Source != old {
+				t.Fatalf("got %+v from another Source while draining the backlog", line)
+			}
+			if !line.End {
+				got = append(got, line.Text)
+
+				continue
+			}
+			if strings.Join(got, "\x00") != strings.Join(backlog, "\x00") {
+				t.Fatalf("End of the old file after %d lines, want all %d backlog lines first", len(got), len(backlog))
+			}
+
+			return
+		case <-deadline:
+			t.Fatalf("timed out after %s with %d of %d backlog lines and no End", testLineTimeout, len(got), len(backlog))
+		}
+	}
 }
 
 func TestTailerFlushesAnUnterminatedLastLineOfARotatedFile(t *testing.T) {
