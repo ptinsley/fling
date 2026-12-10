@@ -216,8 +216,8 @@ func TestTailerFollowsARenameWhileBlocked(t *testing.T) {
 
 // A writer that has not reopened keeps appending to the old file through its
 // open handle - an application that only reopens its logs when it restarts
-// does until then. Those lines exist nowhere else, and must arrive even though the new
-// file is already being followed.
+// does until then. Those lines exist nowhere else, and must arrive even though
+// the new file is already being followed.
 func TestTailerDrainsTheRotatedFileWhileFollowingTheNewOne(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "")

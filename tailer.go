@@ -24,9 +24,8 @@ import (
 // A rotated file is not abandoned. It moves to a draining list and is read
 // alongside the new file until it has been at EOF and quiet for drainWindow.
 // Writers that have not reopened yet keep appending to it, sometimes for
-// minutes: fling's own rotations rename the file, and an
-// application that only reopens its logs when it restarts writes to the
-// renamed file until then. Those lines exist nowhere else.
+// minutes: fling's own rotations rename the file, and an application that only
+// reopens its logs when it restarts writes to the renamed file until then. Those lines exist nowhere else.
 //
 // Lines from different files interleave, so each carries the Source it came
 // from, and a file's last delivery is an End marker. A consumer assembling

@@ -42,8 +42,8 @@ fling polls each tailed file every 250 ms. When the file at the path is renamed 
 alongside it until the old one has been quiet for 5 minutes. Writers that have not reopened
 yet keep appending to the old file: forked processes reopen on their own schedule, and after
 fling's own rotation an application that only reopens its logs when it restarts writes to
-`<file>.old` until then. Lines from the two files can interleave; `multiline` assembles each file's
-records separately. A file truncated in place (`copytruncate`) is read again from the start.
+`<file>.old` until then. Lines from the two files can interleave; `multiline` assembles each
+file's records separately. A file truncated in place (`copytruncate`) is read again from the start.
 
 Lines can still be lost in two cases a polling tailer cannot see:
 
@@ -190,7 +190,7 @@ carrying `log.flags`, whereas a rejected one is usually just gone.
 ```json
 {
     "path": "/var/log/mysql/error.log",
-    "outputs": ["k8s2elk"],
+    "outputs": ["elk"],
     "multiline": {
         "start_pattern": "^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}",
         "mode": "halt_before",
@@ -215,7 +215,7 @@ Every record here spans several lines, so without assembly the log is unusable.
 ```json
 {
     "path": "/var/log/mysql/slow.log",
-    "outputs": ["k8s2elk"],
+    "outputs": ["elk"],
     "multiline": {
         "start_pattern": "^# User@Host:",
         "mode": "halt_before",
@@ -238,8 +238,8 @@ which is what matters for parsing. The header lines MySQL writes at startup (`Tc
 
 ```json
 {
-    "path": "/webapp/log/nginx/error.log",
-    "outputs": ["k8s2elk"],
+    "path": "/app/log/nginx/error.log",
+    "outputs": ["elk"],
     "multiline": {
         "start_pattern": "^(\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2} |\\[ [EWIDC] \\d{4}-\\d{2}-\\d{2} )",
         "mode": "halt_before",
@@ -307,7 +307,7 @@ Fling can rotate log files on a schedule. Each rotation cycle:
 1. Renames matching files to `<filename>.old`.
 2. Executes `rotate_command` via a shell (`sh -c`).
 
-**Why `rotate_command` exists:** After Fling renames a log file, the application that writes to that file still has the old file descriptor open and will continue writing to the renamed `.old` file. The `rotate_command` is used to signal the application to reopen its log files — typically by sending a SIGHUP or using a service manager command (e.g., `s6-svc -h /var/run/s6/services/nginx`).
+**Why `rotate_command` exists:** After Fling renames a log file, the application that writes to that file still has the old file descriptor open and will continue writing to the renamed `.old` file. The `rotate_command` is used to signal the application to reopen its log files — typically by sending it a signal or using its own reopen command (e.g., `nginx -s reopen`).
 
 **Thundering herd prevention:** When many Fling instances rotate simultaneously, the downstream applications may all restart at once. To avoid this, Fling adds a random offset (0 to `ROTATE_WINDOW` seconds, default 600) to each `rotate_interval`. Set `ROTATE_WINDOW` to tune the spread, or set it to a small value (e.g., `1`) to effectively disable randomization.
 
@@ -318,9 +318,9 @@ Fling can rotate log files on a schedule. Each rotation cycle:
     "input": {
         "files": [
             {
-                "path": "/webapp/log/production.log",
+                "path": "/app/log/production.log",
                 "outputs": [
-                    "k8s2elk"
+                    "elk"
                 ],
                 "injections": [
                     {
@@ -338,11 +338,11 @@ Fling can rotate log files on a schedule. Each rotation cycle:
                 ]
             },
             {
-                "path": "/webapp/log/nginx/access.jlog",
+                "path": "/app/log/nginx/access.json.log",
                 "is_json": true,
                 "outputs": [
-                    "k8s2bq",
-                    "k8s2elk"
+                    "bigquery",
+                    "elk"
                 ],
                 "injections": [
                     {
@@ -364,24 +364,24 @@ Fling can rotate log files on a schedule. Each rotation cycle:
     "rotations": [
         {
             "files": [
-                "/webapp/logs/nginx/access.jlog",
-                "/webapp/logs/nginx/error.log"
+                "/app/log/nginx/access.json.log",
+                "/app/log/nginx/error.log"
             ],
-            "rotate_command": "s6-svc -h /var/run/s6/services/nginx",
+            "rotate_command": "nginx -s reopen",
             "rotate_interval": 300
         }
     ],
     "output": {
         "pubsub": [
             {
-                "name": "k8s2elk",
+                "name": "elk",
                 "project": "project",
-                "topic": "fling-k8s"
+                "topic": "fling-logs"
             },
             {
-                "name": "k8s2bq",
+                "name": "bigquery",
                 "project": "project",
-                "topic": "fling-k8s-bqonly"
+                "topic": "fling-logs-bigquery"
             }
         ]
     }

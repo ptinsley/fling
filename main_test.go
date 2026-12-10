@@ -324,8 +324,8 @@ func TestAggregatorNginxErrorLogWithRubyBacktrace(t *testing.T) {
 	lines := []string{
 		`2026/07/28 10:23:45 [error] 1234#0: *567 Passenger: app error, client: 10.0.0.1`,
 		`App 4242 stderr: ActiveRecord::StatementInvalid (Mysql2::Error: Lost connection)`,
-		`App 4242 stderr:   from /webapp/app/models/order.rb:88:in 'total'`,
-		`App 4242 stderr:   from /webapp/app/controllers/orders_controller.rb:12:in 'show'`,
+		`App 4242 stderr:   from /srv/app/models/order.rb:88:in 'total'`,
+		`App 4242 stderr:   from /srv/app/controllers/orders_controller.rb:12:in 'show'`,
 		`[ E 2026-07-28 10:23:46.9999 1234/T5 age/Cor/Con.h:200 ]: Could not spawn process`,
 		`  Error ID: abcdef01`,
 		`2026/07/28 10:23:47 [warn] 1234#0: *568 upstream server temporarily disabled`,

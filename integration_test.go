@@ -414,7 +414,7 @@ SELECT SLEEP(3);
 		// second entry. Expect exactly 2 events.
 		"nginx_error.log": `2026/07/28 10:23:45 [error] 1234#0: *567 Passenger: app error, client: 10.0.0.1
 App 4242 stderr: ActiveRecord::StatementInvalid (Mysql2::Error: Lost connection)
-App 4242 stderr:   from /webapp/app/models/order.rb:88
+App 4242 stderr:   from /srv/app/models/order.rb:88
 2026/07/28 10:23:47 [warn] 1234#0: *568 upstream server temporarily disabled
 `,
 		// Scenario 8: a lone record is appended later with nothing following it,
@@ -1225,9 +1225,9 @@ const (
 	shutdownMultilineTimeoutMS = 600000
 )
 
-// TestGracefulShutdown sends SIGTERM - what Kubernetes and process supervisors send on every
-// deploy and restart - with a backlog unshipped and a multi-line record still
-// assembling, and asserts fling ships all of it and exits cleanly.
+// TestGracefulShutdown sends SIGTERM - what Kubernetes and process supervisors
+// send on every deploy and restart - with a backlog unshipped and a multi-line
+// record still assembling, and asserts fling ships all of it and exits cleanly.
 func TestGracefulShutdown(t *testing.T) {
 	launcher := requirePrereqs(t)
 
