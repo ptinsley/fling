@@ -570,25 +570,23 @@ func appendLines(t *testing.T, path string, lines ...string) {
 	}
 }
 
-func TestPubSubIntegration(t *testing.T) {
-	launcher := requirePrereqs(t)
+// startSubscriber boots an emulator, creates the topic and subscription, and
+// starts collecting before any fling process exists so nothing published during
+// startup is lost. stop ends the receive and fails the test if it broke.
+func startSubscriber(t *testing.T, launcher string) (host string, got *collector, stop func()) {
+	t.Helper()
 
-	dir := t.TempDir()
-	writeFixtures(t, dir)
-	configPath := writeConfig(t, dir)
-	bin := buildFling(t, dir)
-
-	host := startEmulator(t, launcher, freePort(t))
+	host = startEmulator(t, launcher, freePort(t))
 	t.Setenv("PUBSUB_EMULATOR_HOST", host)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel)
 
 	client, err := pubsub.NewClient(ctx, integrationProject)
 	if err != nil {
 		t.Fatalf("could not create pubsub client against emulator %s: %v", host, err)
 	}
-	defer client.Close()
+	t.Cleanup(func() { client.Close() })
 
 	topic, err := client.CreateTopic(ctx, integrationTopic)
 	if err != nil {
@@ -600,8 +598,7 @@ func TestPubSubIntegration(t *testing.T) {
 	}
 	sub.ReceiveSettings.MaxOutstandingMessages = 100
 
-	// Subscribe before fling starts so nothing published during startup is lost.
-	got := &collector{received: make(map[string][]map[string]interface{})}
+	got = &collector{received: make(map[string][]map[string]interface{})}
 	receiveDone := make(chan error, 1)
 	go func() {
 		receiveDone <- sub.Receive(ctx, func(_ context.Context, msg *pubsub.Message) {
@@ -617,11 +614,25 @@ func TestPubSubIntegration(t *testing.T) {
 		})
 	}()
 
-	flingOut := &safeBuffer{}
-	fling := exec.Command(bin, "-c", configPath, "-d")
+	stop = func() {
+		cancel()
+		if err := <-receiveDone; err != nil && ctx.Err() == nil {
+			t.Fatalf("subscription receive failed: %v", err)
+		}
+	}
+	return host, got, stop
+}
+
+// startFling runs the compiled binary against the emulator and returns its
+// combined output for readiness polling. It is killed when the test ends.
+func startFling(t *testing.T, bin, configPath, host string, extraArgs ...string) *safeBuffer {
+	t.Helper()
+
+	out := &safeBuffer{}
+	fling := exec.Command(bin, append([]string{"-c", configPath, "-d"}, extraArgs...)...)
 	fling.Env = append(os.Environ(), "PUBSUB_EMULATOR_HOST="+host)
-	fling.Stdout = flingOut
-	fling.Stderr = flingOut
+	fling.Stdout = out
+	fling.Stderr = out
 	if err := fling.Start(); err != nil {
 		t.Fatalf("could not start fling: %v", err)
 	}
@@ -631,6 +642,19 @@ func TestPubSubIntegration(t *testing.T) {
 			_ = fling.Wait()
 		}
 	})
+	return out
+}
+
+func TestPubSubIntegration(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	dir := t.TempDir()
+	writeFixtures(t, dir)
+	configPath := writeConfig(t, dir)
+	bin := buildFling(t, dir)
+
+	host, got, stopReceiving := startSubscriber(t, launcher)
+	flingOut := startFling(t, bin, configPath, host)
 
 	// Everything above ran before fling started, so each fixture's pre-existing
 	// content is what a read_from_beginning source must pick up and what a
@@ -718,11 +742,7 @@ func TestPubSubIntegration(t *testing.T) {
 			messageWaitTimeout, strings.Join(missing, "\n"), flingOut.String())
 	}
 	time.Sleep(settleDelay)
-
-	cancel()
-	if err := <-receiveDone; err != nil && ctx.Err() == nil {
-		t.Fatalf("subscription receive failed: %v", err)
-	}
+	stopReceiving()
 
 	t.Logf("received %d messages across %d generators", got.total, len(got.counts()))
 
@@ -863,4 +883,213 @@ func verify(t *testing.T, exp expectation, msgs []map[string]interface{}) {
 			}
 		}
 	}
+}
+
+// --- Rotation ----------------------------------------------------------------
+
+const (
+	// Rotations per mode. A missed rename stalls the tail for good, so one miss
+	// fails the test. Each rotation happens while the tailer is blocked for
+	// several poll intervals, so the race is lost every time, not by luck.
+	rotationCount = 2
+	// Lines per generation. The tailer only blocks once fling's per-output
+	// channel (1000 events, see the make(chan FlingEvent, 1000) in main.go) is
+	// full, so a burst at or under that is buffered instantly and the tailer is
+	// back waiting on change events before the rename - and catches it. The
+	// excess over the buffer is what holds the tailer blocked, mid-handoff,
+	// while the file is renamed: the production condition of a backlogged file
+	// rotating. At tens of publishes a second against the emulator, 250 extra
+	// lines is several seconds of blocking, against a 250ms poll interval.
+	rotationBurst = 1250
+)
+
+// TestRotationIntegration renames the tailed file out from under fling while it
+// is busy, the way size-based loggers rotate (log/app.log -> .0), and
+// asserts every line from every generation of the file arrives.
+//
+// Each generation starts with a single head line, and the next burst is only
+// written once that head has landed. The head is the proof that fling followed
+// the rename onto the new file; without that gate a second rename could land
+// before the first was followed, and the test would lose a whole generation to
+// its own pacing rather than to fling.
+func TestRotationIntegration(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	root := t.TempDir()
+	bin := buildFling(t, root)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+
+	modes := []struct {
+		name string
+		args []string
+	}{
+		{name: "poll"},
+		{name: "inotify", args: []string{"-i"}},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			generator := "rotation-" + mode.name
+			dir := filepath.Join(root, mode.name)
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				t.Fatalf("could not create %s: %v", dir, err)
+			}
+
+			// The file exists, empty, before fling starts. read_from_beginning
+			// means a line written before the tail opens is still read, so the
+			// first head line needs no settle delay to be safe.
+			logPath := filepath.Join(dir, "app.log")
+			if err := os.WriteFile(logPath, nil, 0644); err != nil {
+				t.Fatalf("could not create %s: %v", logPath, err)
+			}
+			configPath := writeRotationConfig(t, dir, logPath, generator)
+
+			flingOut := startFling(t, bin, configPath, host, mode.args...)
+			if !waitFor(tailReadyTimeout, func() bool {
+				return strings.Contains(flingOut.String(), logPath)
+			}) {
+				t.Fatalf("fling never reported tailing %s within %s\nfling output:\n%s",
+					logPath, tailReadyTimeout, flingOut.String())
+			}
+
+			line := func(gen, seq int) string {
+				return fmt.Sprintf("%s gen=%d seq=%d", generator, gen, seq)
+			}
+			arrived := func(text string) bool {
+				for _, msg := range got.forGenerator(generator) {
+					if msg["message"] == text {
+						return true
+					}
+				}
+				return false
+			}
+
+			for gen := 0; gen <= rotationCount; gen++ {
+				head := line(gen, 0)
+				appendLines(t, logPath, head)
+				if !waitFor(messageWaitTimeout, func() bool { return arrived(head) }) {
+					if gen == 0 {
+						t.Fatalf("first line %q never arrived within %s\nfling output (tail):\n%s",
+							head, messageWaitTimeout, lastLines(flingOut.String(), 40))
+					}
+					t.Fatalf("fling stopped following %s after rotation %d of %d: "+
+						"the head of the new file, %q, never arrived within %s "+
+						"(received %d lines in total)\nfling output (tail):\n%s",
+						logPath, gen, rotationCount, head, messageWaitTimeout,
+						got.counts()[generator], lastLines(flingOut.String(), 40))
+				}
+
+				burst := make([]string, 0, rotationBurst-1)
+				for seq := 1; seq < rotationBurst; seq++ {
+					burst = append(burst, line(gen, seq))
+				}
+				appendLines(t, logPath, burst...)
+
+				if gen == rotationCount {
+					break
+				}
+
+				// Rename once fling has started on the burst and is still working
+				// through it, then put a fresh file at the original path. Waiting
+				// for the first burst line matters: renaming before the tailer
+				// wakes means it never reads the burst from the old file at all,
+				// which is a different loss from the one this test pins down.
+				first := line(gen, 1)
+				if !waitFor(messageWaitTimeout, func() bool { return arrived(first) }) {
+					t.Fatalf("generation %d: %q never arrived within %s\nfling output (tail):\n%s",
+						gen, first, messageWaitTimeout, lastLines(flingOut.String(), 40))
+				}
+				rotated := fmt.Sprintf("%s.%d", logPath, gen)
+				if err := os.Rename(logPath, rotated); err != nil {
+					t.Fatalf("could not rotate %s to %s: %v", logPath, rotated, err)
+				}
+				if err := os.WriteFile(logPath, nil, 0644); err != nil {
+					t.Fatalf("could not recreate %s after rotation: %v", logPath, err)
+				}
+			}
+
+			// Every line was written to a file before that file was renamed, so
+			// none of them sit in a race with the rotation. All of them must
+			// arrive, and exactly once.
+			want := (rotationCount + 1) * rotationBurst
+			if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= want }) {
+				t.Fatalf("got %d of %d lines within %s after the final generation\nfling output (tail):\n%s",
+					got.counts()[generator], want, messageWaitTimeout, lastLines(flingOut.String(), 40))
+			}
+			time.Sleep(settleDelay)
+
+			seen := make(map[string]int, want)
+			for _, msg := range got.forGenerator(generator) {
+				text, _ := msg["message"].(string)
+				seen[text]++
+			}
+			var missing, duplicated []string
+			for gen := 0; gen <= rotationCount; gen++ {
+				for seq := 0; seq < rotationBurst; seq++ {
+					text := line(gen, seq)
+					switch seen[text] {
+					case 0:
+						missing = append(missing, text)
+					case 1:
+					default:
+						duplicated = append(duplicated, fmt.Sprintf("%s (x%d)", text, seen[text]))
+					}
+				}
+			}
+			if len(missing) > 0 || len(duplicated) > 0 || len(seen) != want {
+				t.Errorf("got %d distinct lines, want %d; %d missing, %d duplicated\n"+
+					"first missing: %v\nfirst duplicated: %v",
+					len(seen), want, len(missing), len(duplicated),
+					firstN(missing, 5), firstN(duplicated, 5))
+			}
+		})
+	}
+
+	stopReceiving()
+}
+
+// lastLines keeps a failure readable: fling runs with -d, so its full output
+// is one "Published Message" line per event.
+func lastLines(text string, n int) string {
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func firstN(items []string, n int) []string {
+	if len(items) < n {
+		return items
+	}
+	return items[:n]
+}
+
+func writeRotationConfig(t *testing.T, dir, logPath, generator string) string {
+	t.Helper()
+
+	const tmpl = `{
+  "input": {
+    "files": [
+      {
+        "path": %q,
+        "is_json": false, "is_glob": false, "read_from_beginning": true,
+        "outputs": ["test-output"],
+        "injections": [{"field": "generator", "value": %q}]
+      }
+    ]
+  },
+  "output": {
+    "pubsub": [
+      {"name": "test-output", "project": %q, "topic": %q, "auth_file": ""}
+    ]
+  }
+}`
+
+	path := filepath.Join(dir, "config.json")
+	body := fmt.Sprintf(tmpl, logPath, generator, integrationProject, integrationTopic)
+	if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+		t.Fatalf("could not write rotation config: %v", err)
+	}
+	return path
 }
