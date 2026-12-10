@@ -16,9 +16,12 @@ concurrency:
 
 jobs:
   test:
-    # GitHub-hosted, not self-hosted: this repo is public, and a fork's pull
-    # request runs this workflow with its own code.
-    runs-on: ubuntu-latest
+    # Self-hosted. This repo is public and a fork's pull request runs this
+    # workflow with the fork's code, so outside contributors' runs must be
+    # approved before they start (repo Settings > Actions > General).
+    # The runner needs a C toolchain for -race; the setup steps below
+    # provide Go, the JRE and the Pub/Sub emulator.
+    runs-on: self-hosted
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
