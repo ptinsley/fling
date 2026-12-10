@@ -226,6 +226,12 @@ func (c *collector) add(gen string, data map[string]interface{}) {
 	c.total++
 }
 
+func (c *collector) totalCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.total
+}
+
 func (c *collector) forGenerator(gen string) []map[string]interface{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -676,7 +682,7 @@ func TestPubSubIntegration(t *testing.T) {
 	}
 
 	// The publish path is up once fling's own init message lands.
-	if !waitFor(tailReadyTimeout, func() bool { return got.total > 0 }) {
+	if !waitFor(tailReadyTimeout, func() bool { return got.totalCount() > 0 }) {
 		t.Fatalf("fling's Pub/Sub init message never arrived within %s\nfling output:\n%s",
 			tailReadyTimeout, flingOut.String())
 	}
@@ -744,7 +750,7 @@ func TestPubSubIntegration(t *testing.T) {
 	time.Sleep(settleDelay)
 	stopReceiving()
 
-	t.Logf("received %d messages across %d generators", got.total, len(got.counts()))
+	t.Logf("received %d messages across %d generators", got.totalCount(), len(got.counts()))
 
 	for _, exp := range expectations {
 		t.Run(exp.Generator, func(t *testing.T) {
