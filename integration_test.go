@@ -319,9 +319,27 @@ func freePort(t *testing.T) int {
 	return listener.Addr().(*net.TCPAddr).Port
 }
 
+// emulator - a running Pub/Sub emulator. It runs in its own process group so a
+// signal reaches every process it is made of: the gcloud fallback spawns the
+// JVM as a child.
+type emulator struct {
+	host string
+	pgid int
+}
+
+// signal sends sig to the whole emulator. SIGSTOP freezes it with its
+// connections open, so clients see an emulator that never answers - an outage -
+// and SIGCONT ends the outage with the topic and everything on it intact.
+func (e *emulator) signal(t *testing.T, sig syscall.Signal) {
+	t.Helper()
+	if err := syscall.Kill(-e.pgid, sig); err != nil {
+		t.Fatalf("could not send %v to the emulator: %v", sig, err)
+	}
+}
+
 // startEmulator boots the emulator and blocks until it answers, or fails the
 // test with the emulator's own output.
-func startEmulator(t *testing.T, launcher string, port int) string {
+func startEmulator(t *testing.T, launcher string, port int) *emulator {
 	t.Helper()
 
 	host := fmt.Sprintf("localhost:%d", port)
@@ -336,13 +354,16 @@ func startEmulator(t *testing.T, launcher string, port int) string {
 	out := &safeBuffer{}
 	cmd.Stdout = out
 	cmd.Stderr = out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("could not start the Pub/Sub emulator: %v", err)
 	}
 
 	t.Cleanup(func() {
 		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
+			// The whole group, stopped or not: killing only the launcher
+			// would leave the gcloud fallback's JVM running.
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			_ = cmd.Wait()
 		}
 	})
@@ -364,7 +385,7 @@ func startEmulator(t *testing.T, launcher string, port int) string {
 			host, emulatorReadyTimeout, out.String())
 	}
 
-	return host
+	return &emulator{host: host, pgid: cmd.Process.Pid}
 }
 
 func writeFixtures(t *testing.T, dir string) {
@@ -581,7 +602,17 @@ func appendLines(t *testing.T, path string, lines ...string) {
 func startSubscriber(t *testing.T, launcher string) (host string, got *collector, stop func()) {
 	t.Helper()
 
-	host = startEmulator(t, launcher, freePort(t))
+	emu, got, stop := startSubscriberWithEmulator(t, launcher)
+	return emu.host, got, stop
+}
+
+// startSubscriberWithEmulator is startSubscriber for tests that need to signal
+// the emulator itself.
+func startSubscriberWithEmulator(t *testing.T, launcher string) (emu *emulator, got *collector, stop func()) {
+	t.Helper()
+
+	emu = startEmulator(t, launcher, freePort(t))
+	host := emu.host
 	t.Setenv("PUBSUB_EMULATOR_HOST", host)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -629,7 +660,7 @@ func startSubscriber(t *testing.T, launcher string) (host string, got *collector
 			t.Fatalf("subscription receive failed: %v", err)
 		}
 	}
-	return host, got, stop
+	return emu, got, stop
 }
 
 // startFling runs the compiled binary against the emulator and returns its
@@ -1697,5 +1728,99 @@ func TestGlobDoesNotRetailARotatedFile(t *testing.T) {
 	}
 	if len(seen) != len(written) {
 		t.Errorf("got %d distinct lines, want %d", len(seen), len(written))
+	}
+}
+
+// --- Pub/Sub outage ----------------------------------------------------------
+
+const (
+	// outageDuration is longer than the 60s the Pub/Sub client allows a publish,
+	// retries included, by default. Past that the old publisher gave up on each
+	// batch, logged it, and read the next 1000 events in to drop the same way.
+	outageDuration = 75 * time.Second
+	// outageLines is written during the outage: past the 1000 messages flow
+	// control holds plus the 1000-event output channel, so the tailer is blocked
+	// and the rest waits in the file.
+	outageLines = 3000
+)
+
+// TestPubSubOutageLosesNothing freezes the emulator for longer than the client's
+// default publish timeout while fling has a backlog, then lets it answer again.
+// Every line must arrive exactly once: during an outage the backlog belongs in
+// the log file, held there by flow control, not dropped.
+func TestPubSubOutageLosesNothing(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "outage"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	emu, got, stopReceiving := startSubscriberWithEmulator(t, launcher)
+	// If the test fails mid-outage, let the emulator answer so cleanup is quick.
+	t.Cleanup(func() { _ = syscall.Kill(-emu.pgid, syscall.SIGCONT) })
+
+	logPath := filepath.Join(dir, "app.log")
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not create %s: %v", logPath, err)
+	}
+	configPath := writeSingleFileConfig(t, dir, logPath, generator)
+
+	flingOut := startFling(t, bin, configPath, emu.host)
+	if !waitFor(tailReadyTimeout, func() bool { return followingFile(flingOut.String(), logPath) }) {
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	// Publishing works before the outage.
+	appendLines(t, logPath, generator+" before")
+	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] == 1 }) {
+		t.Fatalf("first line never arrived within %s\nfling output (tail):\n%s",
+			messageWaitTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	emu.signal(t, syscall.SIGSTOP)
+	outageStart := time.Now()
+
+	backlog := make([]string, outageLines)
+	for i := range backlog {
+		backlog[i] = fmt.Sprintf("%s seq=%d", generator, i)
+	}
+	appendLines(t, logPath, backlog...)
+
+	// Hold the outage. Nothing can arrive, so there is nothing to poll for;
+	// the duration is the scenario.
+	time.Sleep(outageDuration - time.Since(outageStart))
+	emu.signal(t, syscall.SIGCONT)
+
+	want := outageLines + 1
+	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= want }) {
+		t.Fatalf("got %d of %d lines within %s of a %s outage ending; fling dropped what it could not publish\n"+
+			"fling output (tail):\n%s",
+			got.counts()[generator], want, messageWaitTimeout, outageDuration,
+			lastLines(flingOut.String(), 20))
+	}
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	seen := make(map[string]int, want)
+	for _, msg := range got.forGenerator(generator) {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	var missing, duplicated int
+	for _, text := range append([]string{generator + " before"}, backlog...) {
+		switch seen[text] {
+		case 0:
+			missing++
+		case 1:
+		default:
+			duplicated++
+		}
+	}
+	if missing > 0 || duplicated > 0 {
+		t.Errorf("%d missing and %d duplicated of %d lines across the outage", missing, duplicated, want)
+	}
+	if strings.Contains(flingOut.String(), "Failed to publish message") {
+		t.Errorf("fling logged a failed publish during the outage; it should have kept retrying\nfling output (tail):\n%s",
+			lastLines(flingOut.String(), 20))
 	}
 }
