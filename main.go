@@ -944,8 +944,10 @@ func fileInWorker(file FlingInFile, outputs *router, ctx context.Context) {
 			}
 
 			if line.End {
-				// A rotated file finished draining. Anything still assembling
-				// from it was cut short, since no more of it is coming.
+				// A file the tailer will not read again: a rotated file that
+				// finished draining, or the content before a copytruncate.
+				// Anything still assembling from it was cut short, since no
+				// more of it is coming.
 				aggregators.retire(line.Source, file, outputs)
 
 				continue

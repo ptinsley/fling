@@ -49,10 +49,6 @@ const (
 	// publishing MORE than expected still trips the exact-count assertion.
 	settleDelay = 2 * time.Second
 
-	// Covers the gap between fling logging that it is tailing a file and the
-	// worker goroutine actually seeking to end. See the comment at its use.
-	tailSettleDelay = 2 * time.Second
-
 	// Matches the glob_interval in the generated config.
 	globInterval = 2
 )
@@ -727,9 +723,9 @@ func TestPubSubIntegration(t *testing.T) {
 	} {
 		path := filepath.Join(dir, name)
 		if !waitFor(tailReadyTimeout, func() bool {
-			return strings.Contains(flingOut.String(), path)
+			return followingFile(flingOut.String(), path)
 		}) {
-			t.Fatalf("fling never reported tailing %s within %s\nfling output:\n%s",
+			t.Fatalf("fling never reported following %s within %s\nfling output:\n%s",
 				path, tailReadyTimeout, flingOut.String())
 		}
 	}
@@ -740,13 +736,9 @@ func TestPubSubIntegration(t *testing.T) {
 			tailReadyTimeout, flingOut.String())
 	}
 
-	// "Adding tail for file" is logged when the worker goroutine is spawned, but
-	// a tail-mode source does not seek to end until inside that goroutine. The
-	// log line is therefore a lower bound, not proof the seek finished, and
-	// appending inside that window would put lines ahead of the seek point where
-	// they are skipped. This is the one wait that cannot be replaced by a signal
-	// the process actually emits.
-	time.Sleep(tailSettleDelay)
+	// Every file above logged "Following file", which the tailer emits only
+	// after it has opened the file and, in tail mode, seeked to its end. So
+	// nothing appended from here on can land ahead of a seek point.
 
 	appendLines(t, filepath.Join(dir, "static.log"), "static-appended-1", "static-appended-2")
 	appendLines(t, filepath.Join(dir, "static_beginning.log"), "beginning-appended-1", "beginning-appended-2")
@@ -759,7 +751,7 @@ func TestPubSubIntegration(t *testing.T) {
 		t.Fatalf("could not create glob file: %v", err)
 	}
 	if !waitFor(globDiscoverTimeout, func() bool {
-		return strings.Contains(flingOut.String(), globFile)
+		return followingFile(flingOut.String(), globFile)
 	}) {
 		t.Fatalf("glob watcher never discovered %s within %s (glob_interval=%ds)\nfling output:\n%s",
 			globFile, globDiscoverTimeout, globInterval, flingOut.String())
@@ -997,9 +989,9 @@ func TestRotationIntegration(t *testing.T) {
 
 	flingOut := startFling(t, bin, configPath, host)
 	if !waitFor(tailReadyTimeout, func() bool {
-		return strings.Contains(flingOut.String(), logPath)
+		return followingFile(flingOut.String(), logPath)
 	}) {
-		t.Fatalf("fling never reported tailing %s within %s\nfling output:\n%s",
+		t.Fatalf("fling never reported following %s within %s\nfling output:\n%s",
 			logPath, tailReadyTimeout, flingOut.String())
 	}
 
@@ -1123,6 +1115,22 @@ func TestRotationIntegration(t *testing.T) {
 	}
 }
 
+// followingFile reports whether fling has logged "Following file" for path. The
+// tailer logs it once the file is open and, in tail mode, seeked to its end, so
+// after it a test can append without the lines landing ahead of the seek point.
+// "Adding tail for file" is no substitute: it is logged before the worker has
+// opened anything.
+func followingFile(output, path string) bool {
+	quotedPath, _ := json.Marshal(path)
+	for _, line := range strings.Split(output, "\n") {
+		if strings.Contains(line, `"msg":"Following file"`) &&
+			strings.Contains(line, `"path":`+string(quotedPath)) {
+			return true
+		}
+	}
+	return false
+}
+
 // lastLines keeps a failure readable: fling runs with -d, so its full output
 // is one "Published Message" line per event.
 func lastLines(text string, n int) string {
@@ -1207,9 +1215,9 @@ func TestPublishThroughput(t *testing.T) {
 
 	flingOut := startFling(t, bin, configPath, host)
 	if !waitFor(tailReadyTimeout, func() bool {
-		return strings.Contains(flingOut.String(), logPath)
+		return followingFile(flingOut.String(), logPath)
 	}) {
-		t.Fatalf("fling never reported tailing %s within %s\nfling output (tail):\n%s",
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
 			logPath, tailReadyTimeout, lastLines(flingOut.String(), 40))
 	}
 
@@ -1308,8 +1316,8 @@ func TestGracefulShutdown(t *testing.T) {
 	fling := startFlingProcess(t, bin, configPath, host)
 	flingOut := fling.out
 	for _, path := range []string{plainPath, multiPath} {
-		if !waitFor(tailReadyTimeout, func() bool { return strings.Contains(flingOut.String(), path) }) {
-			t.Fatalf("fling never reported tailing %s within %s\nfling output (tail):\n%s",
+		if !waitFor(tailReadyTimeout, func() bool { return followingFile(flingOut.String(), path) }) {
+			t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
 				path, tailReadyTimeout, lastLines(flingOut.String(), 40))
 		}
 	}
@@ -1438,8 +1446,8 @@ func TestShutdownAbortsStuckInputs(t *testing.T) {
 	configPath := writeSingleFileConfig(t, dir, logPath, generator)
 
 	fling := startFlingProcess(t, bin, configPath, deadHost, "--shutdown-timeout", abortShutdownTimeout.String())
-	if !waitFor(tailReadyTimeout, func() bool { return strings.Contains(fling.out.String(), logPath) }) {
-		t.Fatalf("fling never reported tailing %s within %s\nfling output (tail):\n%s",
+	if !waitFor(tailReadyTimeout, func() bool { return followingFile(fling.out.String(), logPath) }) {
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
 			logPath, tailReadyTimeout, lastLines(fling.out.String(), 40))
 	}
 
@@ -1513,8 +1521,8 @@ func TestShutdownReportsFailedPublishes(t *testing.T) {
 	}
 
 	fling := startFlingProcess(t, bin, configPath, host)
-	if !waitFor(tailReadyTimeout, func() bool { return strings.Contains(fling.out.String(), logPath) }) {
-		t.Fatalf("fling never reported tailing %s within %s\nfling output (tail):\n%s",
+	if !waitFor(tailReadyTimeout, func() bool { return followingFile(fling.out.String(), logPath) }) {
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
 			logPath, tailReadyTimeout, lastLines(fling.out.String(), 40))
 	}
 
