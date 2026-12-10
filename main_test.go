@@ -1007,6 +1007,54 @@ func TestValidateConfig(t *testing.T) {
 	})
 }
 
+// Each declared output starts a worker, but the channel map is keyed by name and
+// keeps only one per name. The other worker's channel is never closed, so it
+// never finishes and shutdown waits on it until the deadline.
+func TestValidateConfigRejectsDuplicateOutputNames(t *testing.T) {
+	cases := map[string]FlingOutput{
+		"two pubsub outputs": {
+			PubSubs: []FlingOutPubSub{{Name: "shared"}, {Name: "shared"}},
+		},
+		"two logger outputs": {
+			Loggers: []FlingOutLogger{{Name: "shared"}, {Name: "shared"}},
+		},
+		"pubsub and logger": {
+			PubSubs: []FlingOutPubSub{{Name: "shared"}},
+			Loggers: []FlingOutLogger{{Name: "shared"}},
+		},
+		"logger and elasticsearch": {
+			Loggers:  []FlingOutLogger{{Name: "shared"}},
+			Elastics: []FlingOutElastic{{Name: "shared"}},
+		},
+		"pubsub and bigquery": {
+			PubSubs:    []FlingOutPubSub{{Name: "shared"}},
+			BigQueries: []FlingOutBigQuery{{Name: "shared"}},
+		},
+	}
+
+	for name, output := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := validateConfig(FlingConfig{Output: output})
+			if err == nil {
+				t.Fatal("validateConfig accepted two outputs with the same name")
+			}
+			if !strings.Contains(err.Error(), `"shared"`) {
+				t.Errorf("error %q does not name the duplicated output", err)
+			}
+		})
+	}
+
+	t.Run("distinct names across types are fine", func(t *testing.T) {
+		config := FlingConfig{Output: FlingOutput{
+			PubSubs: []FlingOutPubSub{{Name: "a"}, {Name: "b"}},
+			Loggers: []FlingOutLogger{{Name: "c"}},
+		}}
+		if err := validateConfig(config); err != nil {
+			t.Errorf("validateConfig returned %v, want nil", err)
+		}
+	})
+}
+
 // --- Line counts and flush semantics ---------------------------------------
 
 func TestAggregatorReportsLineCount(t *testing.T) {

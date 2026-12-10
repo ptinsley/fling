@@ -324,8 +324,13 @@ func loadConfig(path string) (FlingConfig, error) {
 	return config, parseError
 }
 
-// validateConfig - fail at startup rather than per-line on a bad multiline block
+// validateConfig - fail at startup on config that would otherwise fail later: a
+// bad multiline block on every line, duplicate output names at shutdown
 func validateConfig(config FlingConfig) error {
+	if err := validateOutputNames(config.Output); err != nil {
+		return err
+	}
+
 	files := append(append([]FlingInFile{}, config.Input.Files...), config.Files...)
 
 	for _, file := range files {
@@ -336,6 +341,39 @@ func validateConfig(config FlingConfig) error {
 		if _, err := newMultilineAggregator(*file.Multiline); err != nil {
 			return fmt.Errorf("input file %q: multiline: %w", file.Path, err)
 		}
+	}
+
+	return nil
+}
+
+// validateOutputNames - inputs address outputs by name across every output type,
+// so a name may be declared once. Each declaration starts a worker, but the
+// channel map keeps one per name; the other worker's channel is never closed and
+// shutdown waits on it until the deadline.
+func validateOutputNames(output FlingOutput) error {
+	type declared struct{ kind, name string }
+
+	var outputs []declared
+	for _, o := range output.PubSubs {
+		outputs = append(outputs, declared{"pubsub", o.Name})
+	}
+	for _, o := range output.Loggers {
+		outputs = append(outputs, declared{"logger", o.Name})
+	}
+	for _, o := range output.Elastics {
+		outputs = append(outputs, declared{"elasticsearch", o.Name})
+	}
+	for _, o := range output.BigQueries {
+		outputs = append(outputs, declared{"bigquery", o.Name})
+	}
+
+	firstKind := make(map[string]string, len(outputs))
+	for _, o := range outputs {
+		if kind, seen := firstKind[o.name]; seen {
+			return fmt.Errorf("output name %q is declared more than once (as %s and as %s); output names must be unique across all output types",
+				o.name, kind, o.kind)
+		}
+		firstKind[o.name] = o.kind
 	}
 
 	return nil
