@@ -566,11 +566,19 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 
 	// Runs once the channel is closed on shutdown: Stop sends whatever is
 	// still batched and waits for it, then every result is settled and
-	// logged before the worker reports itself done.
+	// logged, and only then is the client's connection released, before the
+	// worker reports itself done.
 	defer func() {
 		publisher.Stop()
 		close(results)
 		<-resultsDone
+
+		if closeErr := pubSubClient.Close(); closeErr != nil {
+			log.WithFields(log.Fields{
+				"topic": topicName,
+				"error": closeErr,
+			}).Warn("Could not close pubsub client")
+		}
 	}()
 
 	//send hello message to topic to keep track of what clients, versions etc.. are sending in data.
