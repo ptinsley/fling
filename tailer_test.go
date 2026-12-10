@@ -511,3 +511,104 @@ func TestTailerFinishDeliversEverythingWrittenThenCloses(t *testing.T) {
 		t.Fatalf("Lines still open %s after Finish delivered everything", testLineTimeout)
 	}
 }
+
+// requirePermissions fails a test that provokes errors with chmod when run as
+// root, where permission bits are not enforced and nothing would be provoked.
+func requirePermissions(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Fatal("this test provokes EACCES with chmod, which root bypasses; run go test as an unprivileged user")
+	}
+}
+
+func chmod(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("could not chmod %s: %v", path, err)
+	}
+}
+
+// A stat of the path can fail for reasons that say nothing about rotation - a
+// permission change on the directory, a stale NFS handle. The open file is
+// still the one at the path, so it must be kept, not reopened from the start.
+func TestTailerKeepsItsFileThroughATransientStatError(t *testing.T) {
+	requirePermissions(t)
+	dir := filepath.Join(t.TempDir(), "logs")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "app.log")
+	writeFile(t, path, "a\nb\n")
+
+	logs := recordLogs(t, path)
+	tl := startTestTailer(t, path, true)
+	expectLines(t, tl, "a", "b")
+
+	chmod(t, dir, 0)
+	t.Cleanup(func() { os.Chmod(dir, 0755) })
+	logs.waitFor(t, "Couldn't check tailed path", 1)
+	chmod(t, dir, 0755)
+
+	// The next line is the new one: nothing replayed, nothing ended.
+	appendFile(t, path, "c\n")
+	got := expectLines(t, tl, "c")
+	if got[0].Source != 0 {
+		t.Errorf("c came from Source %d, want the original file's 0", got[0].Source)
+	}
+	if n := logs.count("File rotated"); n != 0 {
+		t.Errorf("a stat error was treated as rotation %d times", n)
+	}
+	// Logged when the state changed, not on every poll while it lasted.
+	if n := logs.count("Couldn't check tailed path"); n != 1 {
+		t.Errorf("stat error logged %d times, want once", n)
+	}
+}
+
+// In tail mode only the content present at startup is skipped. A first open
+// that fails for a reason other than the file not existing - here EACCES - must
+// still skip it once the open succeeds, not replay the whole file.
+func TestTailerDoesNotReplayAfterAFailedFirstOpenInTailMode(t *testing.T) {
+	requirePermissions(t)
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "old\n")
+	chmod(t, path, 0)
+
+	logs := recordLogs(t, path)
+	tl := startTestTailer(t, path, false)
+	waitForOpen(t, tl)
+	logs.waitFor(t, "Couldn't open file to tail", 1)
+
+	chmod(t, path, 0644)
+	logs.waitFor(t, "Following file", 1)
+	appendFile(t, path, "new\n")
+
+	expectLines(t, tl, "new")
+	if n := logs.count("Couldn't open file to tail"); n != 1 {
+		t.Errorf("open error logged %d times, want once", n)
+	}
+}
+
+// A file moved away and back is the same file. Once it is at the path again it
+// is followed from where reading had got to, under its original Source.
+func TestTailerReadoptsAFileMovedAwayAndBack(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "a\n")
+
+	logs := recordLogs(t, path)
+	tl := startTestTailer(t, path, true)
+	expectLines(t, tl, "a")
+
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	logs.waitFor(t, "File rotated", 1)
+	if err := os.Rename(path+".moved", path); err != nil {
+		t.Fatal(err)
+	}
+	logs.waitFor(t, "Following file", 2)
+
+	appendFile(t, path, "b\n")
+	if got := expectLines(t, tl, "b")[0]; got.Source != 0 {
+		t.Errorf("b came from Source %d, want the original 0", got.Source)
+	}
+}

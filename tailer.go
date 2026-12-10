@@ -86,6 +86,16 @@ type tailer struct {
 	current    *followedFile
 	draining   []*followedFile
 	nextSource int
+	// skipExisting - the next successful open seeks to the end. True in tail
+	// mode until an open succeeds or finds no file: only content that existed
+	// at startup is skipped, so it must survive an open that failed for some
+	// other reason, and must not outlive a path that did not exist.
+	skipExisting bool
+	attempted    bool
+	// openErr, statErr - the last error reported for each, so a lasting
+	// problem is logged when it starts rather than on every poll.
+	openErr string
+	statErr string
 }
 
 // newTailer starts following path. With fromStart false the first open seeks to
@@ -108,6 +118,7 @@ func startTailer(path string, fromStart bool, pollInterval, drainWindow time.Dur
 		done:         make(chan struct{}),
 
 		firstOpenAttempted: make(chan struct{}),
+		skipExisting:       !fromStart,
 	}
 	go t.run()
 
@@ -144,20 +155,9 @@ func (t *tailer) run() {
 	defer close(t.Lines)
 	defer t.closeAll()
 
-	first := true
 	for {
 		if t.current == nil {
-			// Only content that existed when fling started is skipped. If the
-			// first attempt finds nothing, whatever appears later was written
-			// since, and seeking past it would lose it.
-			err := t.open(first)
-			if first {
-				close(t.firstOpenAttempted)
-			}
-			first = false
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Couldn't open file to tail")
-			}
+			t.openCurrent()
 		}
 
 		allAtEOF := true
@@ -206,7 +206,33 @@ func (t *tailer) run() {
 	}
 }
 
-func (t *tailer) open(first bool) error {
+// openCurrent tries to open the path as the current file, logging a failure
+// other than the file not existing yet when it first occurs.
+func (t *tailer) openCurrent() {
+	err := t.open()
+	if !t.attempted {
+		t.attempted = true
+		close(t.firstOpenAttempted)
+	}
+
+	switch {
+	case err == nil:
+		t.skipExisting = false
+		t.openErr = ""
+	case errors.Is(err, os.ErrNotExist):
+		// Whatever appears at the path later was written since startup, and
+		// seeking past it would lose it.
+		t.skipExisting = false
+		t.openErr = ""
+	default:
+		if msg := err.Error(); msg != t.openErr {
+			t.openErr = msg
+			log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Couldn't open file to tail")
+		}
+	}
+}
+
+func (t *tailer) open() error {
 	file, err := os.Open(t.path)
 	if err != nil {
 		return err
@@ -219,7 +245,23 @@ func (t *tailer) open(first bool) error {
 		return err
 	}
 
-	if first && !t.fromStart {
+	// A file moved away and then restored is one still draining. Pick it back
+	// up where it was rather than reading it again under a new Source.
+	for i, f := range t.draining {
+		if os.SameFile(f.info, info) {
+			file.Close()
+			last := len(t.draining) - 1
+			copy(t.draining[i:], t.draining[i+1:])
+			t.draining[last] = nil
+			t.draining = t.draining[:last]
+			t.current = f
+			log.WithFields(log.Fields{"path": t.path}).Info("Following file")
+
+			return nil
+		}
+	}
+
+	if t.skipExisting {
 		if _, err := file.Seek(0, io.SeekEnd); err != nil {
 			file.Close()
 
@@ -247,9 +289,22 @@ func (t *tailer) checkCurrent() {
 	f := t.current
 
 	current, err := os.Stat(t.path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		// Unreadable is not gone: a permission change or a stale handle says
+		// nothing about rotation, and treating it as one would read the same
+		// file again from the start once the path came back.
+		if msg := err.Error(); msg != t.statErr {
+			t.statErr = msg
+			log.WithFields(log.Fields{"path": t.path, "error": err}).Warn("Couldn't check tailed path for rotation, keeping the current file")
+		}
+
+		return
+	}
+	t.statErr = ""
+
 	if err != nil || !os.SameFile(f.info, current) {
-		// Renamed away, deleted, or unreadable: nothing more reaches this file
-		// through the path, but writers holding it open may still append.
+		// Renamed away or deleted: nothing more reaches this file through the
+		// path, but writers holding it open may still append.
 		log.WithFields(log.Fields{"path": t.path}).Info("File rotated, draining the old file while following the new one")
 		f.lastRead = time.Now()
 		t.draining = append(t.draining, f)
