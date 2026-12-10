@@ -30,8 +30,25 @@ fling -c <config.json> [-d] [-i] [--version]
 |------|-------------|
 | `-c`, `--config` | **(required)** Path to JSON configuration file |
 | `-d`, `--debug` | Enable debug logging |
-| `-i`, `--inotify` | Use inotify for file monitoring (instead of polling) |
+| `-i`, `--inotify` | Deprecated and ignored; files are always polled (see [File rotation](#file-rotation)) |
 | `--version` | Print version and exit |
+
+## File rotation
+
+fling polls each tailed file every 250 ms. When the file at the path is renamed or deleted
+(size-based rotation such as `app.log` → `app.log.0`), fling keeps reading
+the old file until it has been quiet for 1 s, then follows the new file from its start. The
+quiet period catches writers that have not noticed the rotation yet - forked processes each
+reopen on their own schedule and keep appending to the old file in the meantime. A file
+truncated in place (`copytruncate`) is read again from the start.
+
+Lines can still be lost in two cases a polling tailer cannot see:
+
+- **`copytruncate` regrowth.** If the file is truncated and grows back past where fling had
+  read within one poll, it looks like an append and the start of the new content is skipped.
+  Prefer rename rotation.
+- **A rotated file written to after the quiet period.** A writer that is silent for more than
+  1 s after the rotation and then writes to the old file is not seen.
 
 ## Configuration Reference
 
@@ -234,13 +251,6 @@ what lands in that file varies by application.
   `log.flags` key, so the document never carries the same field twice.
 - **Wide globs are unbounded.** Memory is roughly `max_bytes` × number of tailed files. That
   is fine for a specific file, but putting `multiline` on an open-ended glob has no ceiling.
-- **A file that never falls quiet is never recycled.** fling rebuilds each tail hourly to
-  release handles on rotated files. On a `multiline` input the teardown additionally waits for
-  a 5 s lull, because the rebuilt tail seeks to the end and a line written across the teardown
-  would be lost. A file busy enough never to be quiet for 5 s therefore holds its handles for
-  the life of the process. Inputs without `multiline` fare no better — their recycle needs a
-  full hour of silence — so this is not specific to assembly, but it does mean the hourly
-  recycle is best-effort rather than a bound.
 
 #### Ruby / Java stack traces on a plain-text app log
 

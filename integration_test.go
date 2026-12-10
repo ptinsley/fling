@@ -888,24 +888,30 @@ func verify(t *testing.T, exp expectation, msgs []map[string]interface{}) {
 // --- Rotation ----------------------------------------------------------------
 
 const (
-	// Rotations per mode. A missed rename stalls the tail for good, so one miss
-	// fails the test. Each rotation happens while the tailer is blocked for
-	// several poll intervals, so the race is lost every time, not by luck.
+	// Rotations to perform. A missed rename used to stall the tail for good, so
+	// one miss fails the test. Each rotation happens while the tailer is blocked
+	// for several poll intervals, so that race is lost every time, not by luck.
 	rotationCount = 2
 	// Lines per generation. The tailer only blocks once fling's per-output
 	// channel (1000 events, see the make(chan FlingEvent, 1000) in main.go) is
 	// full, so a burst at or under that is buffered instantly and the tailer is
-	// back waiting on change events before the rename - and catches it. The
-	// excess over the buffer is what holds the tailer blocked, mid-handoff,
-	// while the file is renamed: the production condition of a backlogged file
-	// rotating. At tens of publishes a second against the emulator, 250 extra
-	// lines is several seconds of blocking, against a 250ms poll interval.
+	// back at EOF before the rename. The excess over the buffer is what holds
+	// the tailer blocked, mid-handoff, while the file is renamed: the production
+	// condition of a backlogged file rotating. At tens of publishes a second
+	// against the emulator, 250 extra lines is several seconds of blocking,
+	// against a 250ms poll interval.
 	rotationBurst = 1250
+	// Lines written to each rotated file after the rename, through a handle
+	// opened before it - a forked writer that has not noticed the rotation yet.
+	rotationLateLines = 10
+	// What fling logs when it notices a rotation (see drainRotated).
+	rotationDetectedLog = "File rotated, draining"
 )
 
 // TestRotationIntegration renames the tailed file out from under fling while it
 // is busy, the way size-based loggers rotate (log/app.log -> .0), and
-// asserts every line from every generation of the file arrives.
+// asserts every line from every generation arrives exactly once - including
+// lines a lagging writer appends to the old file after the rename.
 //
 // Each generation starts with a single head line, and the next burst is only
 // written once that head has landed. The head is the proof that fling followed
@@ -915,137 +921,134 @@ const (
 func TestRotationIntegration(t *testing.T) {
 	launcher := requirePrereqs(t)
 
-	root := t.TempDir()
-	bin := buildFling(t, root)
+	const generator = "rotation"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
 	host, got, stopReceiving := startSubscriber(t, launcher)
 
-	modes := []struct {
-		name string
-		args []string
-	}{
-		{name: "poll"},
-		{name: "inotify", args: []string{"-i"}},
+	// The file exists, empty, before fling starts. read_from_beginning means a
+	// line written before the tail opens is still read, so the first head line
+	// needs no settle delay to be safe.
+	logPath := filepath.Join(dir, "app.log")
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not create %s: %v", logPath, err)
+	}
+	configPath := writeRotationConfig(t, dir, logPath, generator)
+
+	flingOut := startFling(t, bin, configPath, host)
+	if !waitFor(tailReadyTimeout, func() bool {
+		return strings.Contains(flingOut.String(), logPath)
+	}) {
+		t.Fatalf("fling never reported tailing %s within %s\nfling output:\n%s",
+			logPath, tailReadyTimeout, flingOut.String())
 	}
 
-	for _, mode := range modes {
-		t.Run(mode.name, func(t *testing.T) {
-			generator := "rotation-" + mode.name
-			dir := filepath.Join(root, mode.name)
-			if err := os.MkdirAll(dir, 0755); err != nil {
-				t.Fatalf("could not create %s: %v", dir, err)
+	var written []string
+	line := func(gen int, kind string, seq int) string {
+		text := fmt.Sprintf("%s gen=%d %s=%d", generator, gen, kind, seq)
+		written = append(written, text)
+		return text
+	}
+	arrived := func(text string) bool {
+		for _, msg := range got.forGenerator(generator) {
+			if msg["message"] == text {
+				return true
 			}
-
-			// The file exists, empty, before fling starts. read_from_beginning
-			// means a line written before the tail opens is still read, so the
-			// first head line needs no settle delay to be safe.
-			logPath := filepath.Join(dir, "app.log")
-			if err := os.WriteFile(logPath, nil, 0644); err != nil {
-				t.Fatalf("could not create %s: %v", logPath, err)
-			}
-			configPath := writeRotationConfig(t, dir, logPath, generator)
-
-			flingOut := startFling(t, bin, configPath, host, mode.args...)
-			if !waitFor(tailReadyTimeout, func() bool {
-				return strings.Contains(flingOut.String(), logPath)
-			}) {
-				t.Fatalf("fling never reported tailing %s within %s\nfling output:\n%s",
-					logPath, tailReadyTimeout, flingOut.String())
-			}
-
-			line := func(gen, seq int) string {
-				return fmt.Sprintf("%s gen=%d seq=%d", generator, gen, seq)
-			}
-			arrived := func(text string) bool {
-				for _, msg := range got.forGenerator(generator) {
-					if msg["message"] == text {
-						return true
-					}
-				}
-				return false
-			}
-
-			for gen := 0; gen <= rotationCount; gen++ {
-				head := line(gen, 0)
-				appendLines(t, logPath, head)
-				if !waitFor(messageWaitTimeout, func() bool { return arrived(head) }) {
-					if gen == 0 {
-						t.Fatalf("first line %q never arrived within %s\nfling output (tail):\n%s",
-							head, messageWaitTimeout, lastLines(flingOut.String(), 40))
-					}
-					t.Fatalf("fling stopped following %s after rotation %d of %d: "+
-						"the head of the new file, %q, never arrived within %s "+
-						"(received %d lines in total)\nfling output (tail):\n%s",
-						logPath, gen, rotationCount, head, messageWaitTimeout,
-						got.counts()[generator], lastLines(flingOut.String(), 40))
-				}
-
-				burst := make([]string, 0, rotationBurst-1)
-				for seq := 1; seq < rotationBurst; seq++ {
-					burst = append(burst, line(gen, seq))
-				}
-				appendLines(t, logPath, burst...)
-
-				if gen == rotationCount {
-					break
-				}
-
-				// Rename once fling has started on the burst and is still working
-				// through it, then put a fresh file at the original path. Waiting
-				// for the first burst line matters: renaming before the tailer
-				// wakes means it never reads the burst from the old file at all,
-				// which is a different loss from the one this test pins down.
-				first := line(gen, 1)
-				if !waitFor(messageWaitTimeout, func() bool { return arrived(first) }) {
-					t.Fatalf("generation %d: %q never arrived within %s\nfling output (tail):\n%s",
-						gen, first, messageWaitTimeout, lastLines(flingOut.String(), 40))
-				}
-				rotated := fmt.Sprintf("%s.%d", logPath, gen)
-				if err := os.Rename(logPath, rotated); err != nil {
-					t.Fatalf("could not rotate %s to %s: %v", logPath, rotated, err)
-				}
-				if err := os.WriteFile(logPath, nil, 0644); err != nil {
-					t.Fatalf("could not recreate %s after rotation: %v", logPath, err)
-				}
-			}
-
-			// Every line was written to a file before that file was renamed, so
-			// none of them sit in a race with the rotation. All of them must
-			// arrive, and exactly once.
-			want := (rotationCount + 1) * rotationBurst
-			if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= want }) {
-				t.Fatalf("got %d of %d lines within %s after the final generation\nfling output (tail):\n%s",
-					got.counts()[generator], want, messageWaitTimeout, lastLines(flingOut.String(), 40))
-			}
-			time.Sleep(settleDelay)
-
-			seen := make(map[string]int, want)
-			for _, msg := range got.forGenerator(generator) {
-				text, _ := msg["message"].(string)
-				seen[text]++
-			}
-			var missing, duplicated []string
-			for gen := 0; gen <= rotationCount; gen++ {
-				for seq := 0; seq < rotationBurst; seq++ {
-					text := line(gen, seq)
-					switch seen[text] {
-					case 0:
-						missing = append(missing, text)
-					case 1:
-					default:
-						duplicated = append(duplicated, fmt.Sprintf("%s (x%d)", text, seen[text]))
-					}
-				}
-			}
-			if len(missing) > 0 || len(duplicated) > 0 || len(seen) != want {
-				t.Errorf("got %d distinct lines, want %d; %d missing, %d duplicated\n"+
-					"first missing: %v\nfirst duplicated: %v",
-					len(seen), want, len(missing), len(duplicated),
-					firstN(missing, 5), firstN(duplicated, 5))
-			}
-		})
+		}
+		return false
+	}
+	waitArrived := func(text, what string) {
+		t.Helper()
+		if !waitFor(messageWaitTimeout, func() bool { return arrived(text) }) {
+			t.Fatalf("%s: %q never arrived within %s (received %d lines in total)\nfling output (tail):\n%s",
+				what, text, messageWaitTimeout, got.counts()[generator], lastLines(flingOut.String(), 40))
+		}
 	}
 
+	for gen := 0; gen <= rotationCount; gen++ {
+		head := line(gen, "seq", 0)
+		appendLines(t, logPath, head)
+		if gen == 0 {
+			waitArrived(head, "first line")
+		} else {
+			waitArrived(head, fmt.Sprintf("fling stopped following %s after rotation %d of %d; head of the new file",
+				logPath, gen, rotationCount))
+		}
+
+		burst := make([]string, 0, rotationBurst-1)
+		for seq := 1; seq < rotationBurst; seq++ {
+			burst = append(burst, line(gen, "seq", seq))
+		}
+		appendLines(t, logPath, burst...)
+
+		if gen == rotationCount {
+			break
+		}
+
+		// The lagging writer opens its handle before the rename and keeps it.
+		lateWriter, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			t.Fatalf("could not open late writer on %s: %v", logPath, err)
+		}
+
+		// Rename once fling has started on the burst and is still working
+		// through it, then put a fresh file at the original path. Waiting for
+		// the first burst line matters: renaming before the tailer wakes tests
+		// the drain rather than the blocked-reader stall this pins down.
+		waitArrived(burst[0], fmt.Sprintf("generation %d", gen))
+		rotated := fmt.Sprintf("%s.%d", logPath, gen)
+		if err := os.Rename(logPath, rotated); err != nil {
+			t.Fatalf("could not rotate %s to %s: %v", logPath, rotated, err)
+		}
+		if err := os.WriteFile(logPath, nil, 0644); err != nil {
+			t.Fatalf("could not recreate %s after rotation: %v", logPath, err)
+		}
+
+		// Write the late lines only once fling has noticed the rotation, so
+		// they land inside its drain of the old file. Written any earlier,
+		// they would just be read on the way to EOF and prove nothing.
+		if !waitFor(messageWaitTimeout, func() bool {
+			return strings.Count(flingOut.String(), rotationDetectedLog) > gen
+		}) {
+			t.Fatalf("fling never logged %q for rotation %d within %s\nfling output (tail):\n%s",
+				rotationDetectedLog, gen+1, messageWaitTimeout, lastLines(flingOut.String(), 40))
+		}
+		for seq := 0; seq < rotationLateLines; seq++ {
+			if _, err := lateWriter.WriteString(line(gen, "late", seq) + "\n"); err != nil {
+				t.Fatalf("late write to %s failed: %v", rotated, err)
+			}
+		}
+		lateWriter.Close()
+	}
+
+	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= len(written) }) {
+		t.Fatalf("got %d of %d lines within %s after the final generation\nfling output (tail):\n%s",
+			got.counts()[generator], len(written), messageWaitTimeout, lastLines(flingOut.String(), 40))
+	}
+	time.Sleep(settleDelay)
 	stopReceiving()
+
+	seen := make(map[string]int, len(written))
+	for _, msg := range got.forGenerator(generator) {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	var missing, duplicated []string
+	for _, text := range written {
+		switch seen[text] {
+		case 0:
+			missing = append(missing, text)
+		case 1:
+		default:
+			duplicated = append(duplicated, fmt.Sprintf("%s (x%d)", text, seen[text]))
+		}
+	}
+	if len(missing) > 0 || len(duplicated) > 0 || len(seen) != len(written) {
+		t.Errorf("got %d distinct lines, want %d; %d missing, %d duplicated\n"+
+			"first missing: %v\nfirst duplicated: %v",
+			len(seen), len(written), len(missing), len(duplicated),
+			firstN(missing, 5), firstN(duplicated, 5))
+	}
 }
 
 // lastLines keeps a failure readable: fling runs with -d, so its full output

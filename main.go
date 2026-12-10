@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -16,7 +15,6 @@ import (
 
 	"cloud.google.com/go/pubsub"
 	"github.com/alecthomas/kingpin/v2"
-	"github.com/hpcloud/tail"
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/api/option"
 )
@@ -24,13 +22,12 @@ import (
 var (
 	configFile  = kingpin.Flag("config", "Configuration file").Required().Short('c').String()
 	debugFlag   = kingpin.Flag("debug", "Enable Debug Logging").Short('d').Bool()
-	inotifyFlag = kingpin.Flag("inotify", "Enable iNotify file monitoring").Short('i').Bool()
+	inotifyFlag = kingpin.Flag("inotify", "Deprecated and ignored: files are always polled").Short('i').Bool()
 	version     = "master" //overridden by build system, master as default
 )
 
 /*
 Todo:
-- See if I can get hpcloud/tail to use logrus?
 - lots of error handling
 - config param defaults
 - add signal handler support
@@ -178,17 +175,6 @@ const (
 	// less often than half of itself and a record can wait timeout + floor.
 	minFlushCheckInterval = 50 * time.Millisecond
 	maxFlushCheckInterval = 250 * time.Millisecond
-
-	// tailRecycleInterval - how often a tail is torn down and rebuilt to release
-	// handles held on rotated files.
-	tailRecycleInterval = time.Hour
-	// tailRecycleQuietWindow - how quiet a file has to be before a due recycle
-	// happens on an aggregating tail. The rebuilt tail seeks to the end of the
-	// file, so a line written across the teardown is lost; waiting for a lull keeps
-	// that window empty, and matches the silence the non-aggregating path relies on.
-	tailRecycleQuietWindow = 5 * time.Second
-	// tailRetryInterval - backoff before retrying a file that could not be tailed.
-	tailRetryInterval = 10 * time.Second
 )
 
 // FlingInjection - fields to add to the log line
@@ -213,6 +199,10 @@ func main() {
 
 	if *debugFlag {
 		log.SetLevel(log.DebugLevel)
+	}
+
+	if *inotifyFlag {
+		log.Warn("-i/--inotify is deprecated and ignored: files are always polled")
 	}
 
 	var config, err = loadConfig(*configFile)
@@ -571,157 +561,57 @@ func startFileWorker(file FlingInFile, outputs map[string]interface{}) {
 }
 
 func fileInWorker(file FlingInFile, outputs map[string]interface{}) {
-	for {
-		tailConfig := tail.Config{Follow: true, ReOpen: true, Poll: !*inotifyFlag}
-		if !file.ReadFromBeginning {
-			tailConfig.Location = &tail.SeekInfo{Offset: 0, Whence: io.SeekEnd}
-		}
+	t := newTailer(file.Path, file.ReadFromBeginning)
 
-		t, tailErr := tail.TailFile(file.Path, tailConfig)
+	log.Info("tailed log")
 
-		if tailErr != nil {
+	var aggregator *multilineAggregator
+	if file.Multiline != nil {
+		var aggErr error
+		aggregator, aggErr = newMultilineAggregator(*file.Multiline)
+		if aggErr != nil {
+			//Config is validated at startup, so reaching this means a bug
 			log.WithFields(log.Fields{
 				"path":  file.Path,
-				"error": tailErr,
-			}).Error("Couldn't tail file")
-
-			// There is no tail to read from, so back off rather than falling
-			// through and dereferencing it.
-			time.Sleep(tailRetryInterval)
-
-			continue
-		}
-
-		log.Info("tailed log")
-
-		var aggregator *multilineAggregator
-		if file.Multiline != nil {
-			var aggErr error
-			aggregator, aggErr = newMultilineAggregator(*file.Multiline)
-			if aggErr != nil {
-				//Config is validated at startup, so reaching this means a bug
-				log.WithFields(log.Fields{
-					"path":  file.Path,
-					"error": aggErr,
-				}).Fatal("Couldn't build multiline aggregator")
-			}
-		}
-
-		// Only armed when aggregating; a nil channel blocks forever in a select, so
-		// the non-multiline path never wakes up for this. While aggregating it also
-		// carries the recycle deadline, which cannot be a timer in the select - see
-		// the recycle comment below.
-		var flushTicker *time.Ticker
-		var flushTick <-chan time.Time
-		if aggregator != nil {
-			flushTicker = time.NewTicker(aggregator.flushInterval())
-			flushTick = flushTicker.C
-		}
-
-		recycleAt := time.Now().Add(tailRecycleInterval)
-		lastLine := time.Now()
-
-		reopen := false
-
-	Processing:
-		for {
-			select {
-			case line := <-t.Lines:
-				if line == nil {
-					// Lines was closed, so the tailer goroutine has already exited
-					// and there is nothing left to drain. This happens on a watcher
-					// error or a permanently failed reopen, which can land
-					// mid-record - flush or the buffered head of the record dies
-					// with the tail.
-					flushPartialAndDispatch(aggregator, file, outputs)
-
-					// Back off before re-tailing. This is the reachable failure
-					// path - TailFile only returns an error when MustExist is set,
-					// which fling never does - so without a delay a permanently
-					// missing file spins hot.
-					reopen = true
-
-					break Processing
-				}
-
-				lastLine = line.Time
-				dispatchLine(line, aggregator, file, outputs)
-			case tick := <-flushTick:
-				if event, ok := aggregator.idleFlush(tick); ok {
-					dispatchEvent(event, file, outputs)
-				}
-
-				// The recycle deadline has to be absolute on this path. Deriving it
-				// from a timer in the select re-arms it on every wake-up, and the
-				// flush ticker above wakes this loop several times a second, so an
-				// aggregating tail would never be recycled at all. Wait for the file
-				// to fall quiet first: it stands in for the silence the timer used to
-				// guarantee, keeping the teardown out of the way of a line in flight
-				// and out of the way of the seek-to-end the rebuilt tail performs.
-				//
-				// Read the clock rather than trusting the tick. A Ticker drops ticks
-				// when this loop stalls - dispatch blocks whenever an output channel
-				// fills - so the tick time can be arbitrarily stale, and a stale one
-				// here defers the recycle for as long as the stall lasts. A stale tick
-				// only delays an idle flush by one interval, so idleFlush above can
-				// keep using it.
-				now := time.Now()
-				if now.Before(recycleAt) || now.Sub(lastLine) < tailRecycleQuietWindow {
-					continue
-				}
-
-				// Kill and drain rather than Stop(). tail.Lines is unbuffered and
-				// sendLine has no Dying() case, so a line in flight blocks the tailer
-				// goroutine until something receives it - and Stop() waits for that
-				// goroutine, so it would wedge both permanently. Draining until Lines
-				// closes unblocks the tailer and keeps the lines it had already read.
-				t.Kill(nil)
-				for line := range t.Lines {
-					dispatchLine(line, aggregator, file, outputs)
-				}
-
-				// Anything still assembling was cut short by the teardown rather than
-				// by its own delimiter, so it must not look like a complete record.
-				flushPartialAndDispatch(aggregator, file, outputs)
-
-				break Processing
-			case <-legacyRecycleTick(aggregator):
-				// Non-aggregating tails keep the original deadline exactly: it is
-				// re-armed on every line, so it only fires after an hour of silence
-				// rather than hourly, and that silence is what makes this t.Stop()
-				// safe. tail.Lines is unbuffered and sendLine blocks on it with no
-				// Dying() case, while Stop() waits for the tailer goroutine, so
-				// stopping with a line in flight would wedge both permanently.
-				t.Stop()
-
-				break Processing
-			}
-		}
-
-		if flushTicker != nil {
-			flushTicker.Stop()
-		}
-
-		if reopen {
-			time.Sleep(tailRetryInterval)
+				"error": aggErr,
+			}).Fatal("Couldn't build multiline aggregator")
 		}
 	}
-}
 
-// legacyRecycleTick - the recycle deadline for a tail with no aggregator, armed
-// fresh on every pass of the select as it always was. An aggregating tail gets nil,
-// which parks the case forever: it carries its own absolute deadline instead.
-func legacyRecycleTick(aggregator *multilineAggregator) <-chan time.Time {
+	// Only armed when aggregating; a nil channel blocks forever in a select, so
+	// the non-multiline path never wakes up for this.
+	var flushTick <-chan time.Time
 	if aggregator != nil {
-		return nil
+		flushTicker := time.NewTicker(aggregator.flushInterval())
+		defer flushTicker.Stop()
+		flushTick = flushTicker.C
 	}
 
-	return time.After(tailRecycleInterval)
+	for {
+		select {
+		case line, ok := <-t.Lines:
+			if !ok {
+				// The tailer only closes Lines once stopped, and nothing stops
+				// it, so this is a bug - but flush rather than lose the record
+				// that was assembling.
+				flushPartialAndDispatch(aggregator, file, outputs)
+				log.WithFields(log.Fields{"path": file.Path}).Error("Tailer exited unexpectedly")
+
+				return
+			}
+
+			dispatchLine(line, aggregator, file, outputs)
+		case tick := <-flushTick:
+			if event, ok := aggregator.idleFlush(tick); ok {
+				dispatchEvent(event, file, outputs)
+			}
+		}
+	}
 }
 
 // dispatchLine - feed one physical line through the aggregator, if there is one,
 // and dispatch whatever records completed
-func dispatchLine(line *tail.Line, aggregator *multilineAggregator, file FlingInFile, outputs map[string]interface{}) {
+func dispatchLine(line *tailLine, aggregator *multilineAggregator, file FlingInFile, outputs map[string]interface{}) {
 	if aggregator == nil {
 		// A zero Lines omits the multiline field entirely, so events from
 		// non-multiline sources are byte-identical to before.

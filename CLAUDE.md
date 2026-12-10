@@ -1,7 +1,8 @@
 # Working in this repo
 
 fling tails log files and ships events to Pub/Sub, BigQuery, Elasticsearch or a
-logger. One Go module, one package: `main.go` plus its tests at the repo root.
+logger. One Go module, one package at the repo root: `main.go`, `tailer.go` (the
+file follower, owned in-tree rather than a library) and their tests.
 
 ## Formatting
 
@@ -44,6 +45,8 @@ gcloud components install pubsub-emulator
 ### Writing tests here
 
 - `main_test.go` — white-box unit tests, `package main`, reaches internals.
+- `tailer_test.go` — the file follower in isolation: rotation, truncation,
+  partial lines, stop. Fast, no emulator; run with `-race`.
 - `integration_test.go` — end-to-end, drives the compiled binary and asserts on
   what landed on the subscription.
 
