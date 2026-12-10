@@ -6,27 +6,109 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 // Short intervals keep these fast; the behaviour under test does not depend on
 // the production values, only on poll < drain.
 const (
 	testPollInterval = 20 * time.Millisecond
-	testDrainWindow  = 200 * time.Millisecond
-	// Bound on any single wait for a line. Generous against the intervals above,
-	// so a failure means the line is not coming rather than that it was slow.
+	// Long enough that nothing is retired early under -race; tests about
+	// retirement timing use testShortDrainWindow instead.
+	testDrainWindow      = time.Second
+	testShortDrainWindow = 200 * time.Millisecond
+	// Bound on any single wait for a line or signal. Generous against the
+	// intervals above, so a failure means it is not coming rather than slow.
 	testLineTimeout = 5 * time.Second
 )
 
 func startTestTailer(t *testing.T, path string, fromStart bool) *tailer {
 	t.Helper()
 
-	tl := startTailer(path, fromStart, testPollInterval, testDrainWindow)
+	return startTestTailerWith(t, path, fromStart, testPollInterval, testDrainWindow)
+}
+
+func startTestTailerWith(t *testing.T, path string, fromStart bool, poll, drain time.Duration) *tailer {
+	t.Helper()
+
+	tl := startTailer(path, fromStart, poll, drain)
 	t.Cleanup(tl.Stop)
 
 	return tl
+}
+
+// logRecorder - a logrus hook keeping the messages logged for one path, so a
+// test can wait on what the tailer reports instead of on elapsed time.
+type logRecorder struct {
+	path string
+
+	mu       sync.Mutex
+	messages []string
+}
+
+// recordLogs captures the tailer's log messages for path until the test ends.
+// Call it before starting the tailer, so the tailer is stopped first.
+func recordLogs(t *testing.T, path string) *logRecorder {
+	t.Helper()
+
+	r := &logRecorder{path: path}
+	logger := log.StandardLogger()
+	previous := make(log.LevelHooks)
+	for level, hooks := range logger.Hooks {
+		previous[level] = append([]log.Hook(nil), hooks...)
+	}
+	logger.AddHook(r)
+	t.Cleanup(func() { logger.ReplaceHooks(previous) })
+
+	return r
+}
+
+func (r *logRecorder) Levels() []log.Level { return log.AllLevels }
+
+func (r *logRecorder) Fire(entry *log.Entry) error {
+	if entry.Data["path"] != r.path {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.messages = append(r.messages, entry.Message)
+
+	return nil
+}
+
+// count reports how many logged messages start with prefix.
+func (r *logRecorder) count(prefix string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	n := 0
+	for _, message := range r.messages {
+		if strings.HasPrefix(message, prefix) {
+			n++
+		}
+	}
+
+	return n
+}
+
+// waitFor polls until at least n messages starting with prefix have been
+// logged, failing with everything logged if the bound expires first.
+func (r *logRecorder) waitFor(t *testing.T, prefix string, n int) {
+	t.Helper()
+
+	deadline := time.Now().Add(testLineTimeout)
+	for r.count(prefix) < n {
+		if time.Now().After(deadline) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			t.Fatalf("wanted %d log messages starting %q within %s, got %q", n, prefix, testLineTimeout, r.messages)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // receiveLines collects n text lines, skipping End markers, failing with what
@@ -137,10 +219,16 @@ func appendFile(t *testing.T, path, body string) {
 	}
 }
 
-// waitForOpen gives the tailer time to open and seek before the test appends,
-// for the tail-mode cases where a line written before the seek is skipped.
-func waitForOpen() {
-	time.Sleep(5 * testPollInterval)
+// waitForOpen waits for the tailer's first attempt to open the path, so a
+// tail-mode test appends only after the seek past existing content.
+func waitForOpen(t *testing.T, tl *tailer) {
+	t.Helper()
+
+	select {
+	case <-tl.firstOpenAttempted:
+	case <-time.After(testLineTimeout):
+		t.Fatalf("tailer did not attempt to open its path within %s", testLineTimeout)
+	}
 }
 
 func TestTailerSkipsExistingContentInTailMode(t *testing.T) {
@@ -148,7 +236,7 @@ func TestTailerSkipsExistingContentInTailMode(t *testing.T) {
 	writeFile(t, path, "old-1\nold-2\n")
 
 	tl := startTestTailer(t, path, false)
-	waitForOpen()
+	waitForOpen(t, tl)
 	appendFile(t, path, "new-1\n")
 
 	expectLines(t, tl, "new-1")
@@ -181,7 +269,7 @@ func TestTailerWaitsForAFileThatDoesNotExistYet(t *testing.T) {
 
 	// Tail mode: the file appearing later is new content, so all of it ships.
 	tl := startTestTailer(t, path, false)
-	waitForOpen()
+	waitForOpen(t, tl)
 	writeFile(t, path, "first\n")
 
 	expectLines(t, tl, "first")
@@ -262,7 +350,7 @@ func TestTailerRetiresARotatedFileOnceQuiet(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "")
 
-	tl := startTestTailer(t, path, true)
+	tl := startTestTailerWith(t, path, true, testPollInterval, testShortDrainWindow)
 	appendFile(t, path, "old\n")
 	old := expectLines(t, tl, "old")[0].Source
 
@@ -322,6 +410,7 @@ func TestTailerFollowsDeleteAndRecreate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "")
 
+	logs := recordLogs(t, path)
 	tl := startTestTailer(t, path, true)
 	appendFile(t, path, "one\n")
 	expectLines(t, tl, "one")
@@ -329,8 +418,8 @@ func TestTailerFollowsDeleteAndRecreate(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	// Long enough that the tailer sees the path missing, not just replaced.
-	time.Sleep(testDrainWindow + 5*testPollInterval)
+	// The tailer must see the path missing, not just replaced.
+	logs.waitFor(t, "File rotated", 1)
 	writeFile(t, path, "two\n")
 
 	expectLines(t, tl, "two")
@@ -340,6 +429,7 @@ func TestTailerRestartsAfterCopyTruncate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "")
 
+	logs := recordLogs(t, path)
 	tl := startTestTailer(t, path, true)
 	appendFile(t, path, "a fairly long line before truncation\n")
 	expectLines(t, tl, "a fairly long line before truncation")
@@ -349,7 +439,7 @@ func TestTailerRestartsAfterCopyTruncate(t *testing.T) {
 	}
 	// The tailer must see the shrink before the file regrows past its offset;
 	// a polling tailer cannot tell a truncate-and-regrow from an append.
-	time.Sleep(5 * testPollInterval)
+	logs.waitFor(t, "File truncated", 1)
 	appendFile(t, path, "short\n")
 
 	expectLines(t, tl, "short")
@@ -360,8 +450,8 @@ func TestTailerStopDoesNotWaitForTheConsumer(t *testing.T) {
 	writeFile(t, path, "pending-1\npending-2\n")
 
 	tl := startTailer(path, true, testPollInterval, testDrainWindow)
-	// Give it time to block handing over pending-1, which nobody receives.
-	time.Sleep(5 * testPollInterval)
+	// Once open it blocks handing over pending-1, which nobody receives.
+	waitForOpen(t, tl)
 
 	stopped := make(chan struct{})
 	go func() {

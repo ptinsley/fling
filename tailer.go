@@ -78,6 +78,10 @@ type tailer struct {
 	stopOnce   sync.Once
 	finishOnce sync.Once
 
+	// firstOpenAttempted - closed once the first attempt to open the path has
+	// completed, whether or not it succeeded. Only tests wait on it.
+	firstOpenAttempted chan struct{}
+
 	// Owned by the run goroutine.
 	current    *followedFile
 	draining   []*followedFile
@@ -102,6 +106,8 @@ func startTailer(path string, fromStart bool, pollInterval, drainWindow time.Dur
 		stop:         make(chan struct{}),
 		finish:       make(chan struct{}),
 		done:         make(chan struct{}),
+
+		firstOpenAttempted: make(chan struct{}),
 	}
 	go t.run()
 
@@ -145,6 +151,9 @@ func (t *tailer) run() {
 			// first attempt finds nothing, whatever appears later was written
 			// since, and seeking past it would lose it.
 			err := t.open(first)
+			if first {
+				close(t.firstOpenAttempted)
+			}
 			first = false
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Couldn't open file to tail")
@@ -226,6 +235,7 @@ func (t *tailer) open(first bool) error {
 		lastRead: time.Now(),
 	}
 	t.nextSource++
+	log.WithFields(log.Fields{"path": t.path}).Info("Following file")
 
 	return nil
 }
