@@ -505,15 +505,7 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 		panic("Invalid Config")
 	}
 
-	var pubSubClient *pubsub.Client
-	var err error
-
-	if authfile == "" {
-		pubSubClient, err = pubsub.NewClient(ctx, project)
-	} else {
-		pubSubClient, err = pubsub.NewClient(ctx, project, option.WithCredentialsFile(authfile))
-	}
-
+	pubSubClient, err := newPubSubClient(ctx, project, authfile)
 	if err != nil {
 		log.WithFields(log.Fields{
 			"project":   project,
@@ -523,17 +515,7 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 		panic("Couldn't authenticate to pubsub")
 	}
 
-	// Batch and publish asynchronously. Waiting on each result capped fling at
-	// one round trip per message - tens a second - so a busy file backed up,
-	// blocked the tailer and shipped late. Flow control blocks rather than the
-	// library's default of ignoring the limit, so a slow or unreachable Pub/Sub
-	// pushes back on the tail instead of growing memory without bound.
-	publisher := pubSubClient.Publisher(topicName)
-	publisher.PublishSettings.FlowControlSettings = pubsub.FlowControlSettings{
-		MaxOutstandingMessages: pubSubMaxOutstandingMessages,
-		MaxOutstandingBytes:    pubSubMaxOutstandingBytes,
-		LimitExceededBehavior:  pubsub.FlowControlBlock,
-	}
+	publisher := newPublisher(pubSubClient, topicName)
 
 	results := make(chan *pubsub.PublishResult, pubSubMaxOutstandingMessages)
 	resultsDone := make(chan struct{})
@@ -575,6 +557,30 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 			Data: message,
 		})
 	}
+}
+
+func newPubSubClient(ctx context.Context, project string, authfile string) (*pubsub.Client, error) {
+	if authfile == "" {
+		return pubsub.NewClient(ctx, project)
+	}
+
+	return pubsub.NewClient(ctx, project, option.WithCredentialsFile(authfile))
+}
+
+// newPublisher - batch and publish asynchronously. Waiting on each result capped
+// fling at one round trip per message - tens a second - so a busy file backed
+// up, blocked the tailer and shipped late. Flow control blocks rather than the
+// library's default of ignoring the limit, so a slow or unreachable Pub/Sub
+// pushes back on the tail instead of growing memory without bound.
+func newPublisher(client *pubsub.Client, topicName string) *pubsub.Publisher {
+	publisher := client.Publisher(topicName)
+	publisher.PublishSettings.FlowControlSettings = pubsub.FlowControlSettings{
+		MaxOutstandingMessages: pubSubMaxOutstandingMessages,
+		MaxOutstandingBytes:    pubSubMaxOutstandingBytes,
+		LimitExceededBehavior:  pubsub.FlowControlBlock,
+	}
+
+	return publisher
 }
 
 // logPublishResults - report each publish as it settles. The client retries
