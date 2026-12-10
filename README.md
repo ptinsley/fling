@@ -36,19 +36,21 @@ fling -c <config.json> [-d] [-i] [--version]
 ## File rotation
 
 fling polls each tailed file every 250 ms. When the file at the path is renamed or deleted
-(size-based rotation such as `app.log` → `app.log.0`), fling keeps reading
-the old file until it has been quiet for 1 s, then follows the new file from its start. The
-quiet period catches writers that have not noticed the rotation yet - forked processes each
-reopen on their own schedule and keep appending to the old file in the meantime. A file
-truncated in place (`copytruncate`) is read again from the start.
+(size-based rotation such as `app.log` → `app.log.0`, or fling's own
+`rotations`), fling follows the new file from its start and keeps reading the old one
+alongside it until the old one has been quiet for 5 minutes. Writers that have not reopened
+yet keep appending to the old file: forked processes reopen on their own schedule, and after
+fling's own rotation an application that only reopens its logs when it restarts writes to
+`<file>.old` until then. Lines from the two files can interleave; `multiline` assembles each file's
+records separately. A file truncated in place (`copytruncate`) is read again from the start.
 
 Lines can still be lost in two cases a polling tailer cannot see:
 
 - **`copytruncate` regrowth.** If the file is truncated and grows back past where fling had
   read within one poll, it looks like an append and the start of the new content is skipped.
   Prefer rename rotation.
-- **A rotated file written to after the quiet period.** A writer that is silent for more than
-  1 s after the rotation and then writes to the old file is not seen.
+- **A rotated file written to after 5 minutes of quiet.** A writer that is silent that long
+  after the rotation and then writes to the old file is not seen.
 
 ## Configuration Reference
 

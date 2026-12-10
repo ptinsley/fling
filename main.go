@@ -593,24 +593,13 @@ func fileInWorker(file FlingInFile, outputs map[string]interface{}) {
 
 	log.Info("tailed log")
 
-	var aggregator *multilineAggregator
-	if file.Multiline != nil {
-		var aggErr error
-		aggregator, aggErr = newMultilineAggregator(*file.Multiline)
-		if aggErr != nil {
-			//Config is validated at startup, so reaching this means a bug
-			log.WithFields(log.Fields{
-				"path":  file.Path,
-				"error": aggErr,
-			}).Fatal("Couldn't build multiline aggregator")
-		}
-	}
+	aggregators := newSourceAggregators(file)
 
 	// Only armed when aggregating; a nil channel blocks forever in a select, so
 	// the non-multiline path never wakes up for this.
 	var flushTick <-chan time.Time
-	if aggregator != nil {
-		flushTicker := time.NewTicker(aggregator.flushInterval())
+	if aggregators != nil {
+		flushTicker := time.NewTicker(aggregators.flushInterval)
 		defer flushTicker.Stop()
 		flushTick = flushTicker.C
 	}
@@ -620,20 +609,117 @@ func fileInWorker(file FlingInFile, outputs map[string]interface{}) {
 		case line, ok := <-t.Lines:
 			if !ok {
 				// The tailer only closes Lines once stopped, and nothing stops
-				// it, so this is a bug - but flush rather than lose the record
-				// that was assembling.
-				flushPartialAndDispatch(aggregator, file, outputs)
+				// it, so this is a bug - but flush rather than lose the records
+				// that were assembling.
+				aggregators.retireAll(file, outputs)
 				log.WithFields(log.Fields{"path": file.Path}).Error("Tailer exited unexpectedly")
 
 				return
 			}
 
-			dispatchLine(line, aggregator, file, outputs)
-		case tick := <-flushTick:
-			if event, ok := aggregator.idleFlush(tick); ok {
-				dispatchEvent(event, file, outputs)
+			if line.End {
+				// A rotated file finished draining. Anything still assembling
+				// from it was cut short, since no more of it is coming.
+				aggregators.retire(line.Source, file, outputs)
+
+				continue
 			}
+
+			dispatchLine(line, aggregators.forSource(line.Source), file, outputs)
+		case tick := <-flushTick:
+			aggregators.idleFlush(tick, file, outputs)
 		}
+	}
+}
+
+// sourceAggregators - one multiline aggregator per file a tail is reading. After
+// a rotation the tailer reads the old and new files side by side, and their lines
+// interleave; a shared aggregator would splice one file's lines into the other's
+// records. Nil when the input has no multiline config, and every method is a
+// no-op on nil.
+type sourceAggregators struct {
+	config        FlingMultiline
+	path          string
+	flushInterval time.Duration
+	bySource      map[int]*multilineAggregator
+}
+
+func newSourceAggregators(file FlingInFile) *sourceAggregators {
+	if file.Multiline == nil {
+		return nil
+	}
+
+	// Built once up front so a bad config fails here, and to learn the flush
+	// interval, which every aggregator from this config shares.
+	probe, err := newMultilineAggregator(*file.Multiline)
+	if err != nil {
+		//Config is validated at startup, so reaching this means a bug
+		log.WithFields(log.Fields{
+			"path":  file.Path,
+			"error": err,
+		}).Fatal("Couldn't build multiline aggregator")
+	}
+
+	return &sourceAggregators{
+		config:        *file.Multiline,
+		path:          file.Path,
+		flushInterval: probe.flushInterval(),
+		bySource:      map[int]*multilineAggregator{},
+	}
+}
+
+// forSource - the aggregator for one file, created on its first line
+func (s *sourceAggregators) forSource(source int) *multilineAggregator {
+	if s == nil {
+		return nil
+	}
+
+	if aggregator, ok := s.bySource[source]; ok {
+		return aggregator
+	}
+
+	aggregator, err := newMultilineAggregator(s.config)
+	if err != nil {
+		log.WithFields(log.Fields{
+			"path":  s.path,
+			"error": err,
+		}).Fatal("Couldn't build multiline aggregator")
+	}
+	s.bySource[source] = aggregator
+
+	return aggregator
+}
+
+func (s *sourceAggregators) idleFlush(tick time.Time, file FlingInFile, outputs map[string]interface{}) {
+	if s == nil {
+		return
+	}
+
+	for _, aggregator := range s.bySource {
+		if event, ok := aggregator.idleFlush(tick); ok {
+			dispatchEvent(event, file, outputs)
+		}
+	}
+}
+
+func (s *sourceAggregators) retire(source int, file FlingInFile, outputs map[string]interface{}) {
+	if s == nil {
+		return
+	}
+
+	if aggregator, ok := s.bySource[source]; ok {
+		flushPartialAndDispatch(aggregator, file, outputs)
+		delete(s.bySource, source)
+	}
+}
+
+func (s *sourceAggregators) retireAll(file FlingInFile, outputs map[string]interface{}) {
+	if s == nil {
+		return
+	}
+
+	for source := range s.bySource {
+		s.retire(source, file, outputs)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -28,27 +29,80 @@ func startTestTailer(t *testing.T, path string, fromStart bool) *tailer {
 	return tl
 }
 
-// expectLines receives exactly want, in order, failing with what arrived instead.
-func expectLines(t *testing.T, tl *tailer, want ...string) {
+// receiveLines collects n text lines, skipping End markers, failing with what
+// arrived if the bound expires first.
+func receiveLines(t *testing.T, tl *tailer, n int) []*tailLine {
 	t.Helper()
 
-	var got []string
-	for len(got) < len(want) {
+	var got []*tailLine
+	for len(got) < n {
 		select {
 		case line, ok := <-tl.Lines:
 			if !ok {
-				t.Fatalf("Lines closed after %q, want %q", got, want)
+				t.Fatalf("Lines closed after %q, want %d lines", texts(got), n)
 			}
-			got = append(got, line.Text)
+			if !line.End {
+				got = append(got, line)
+			}
 		case <-time.After(testLineTimeout):
-			t.Fatalf("timed out after %s with %q, want %q", testLineTimeout, got, want)
+			t.Fatalf("timed out after %s with %q, want %d lines", testLineTimeout, texts(got), n)
 		}
 	}
 
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("got %q, want %q", got, want)
+	return got
+}
+
+func texts(lines []*tailLine) []string {
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		out[i] = line.Text
+	}
+	return out
+}
+
+// expectLines receives exactly want, in order, failing with what arrived instead.
+func expectLines(t *testing.T, tl *tailer, want ...string) []*tailLine {
+	t.Helper()
+
+	got := receiveLines(t, tl, len(want))
+	if strings.Join(texts(got), "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("got %q, want %q", texts(got), want)
+	}
+
+	return got
+}
+
+// expectLinesUnordered is expectLines for lines from files read side by side,
+// whose interleaving is not defined.
+func expectLinesUnordered(t *testing.T, tl *tailer, want ...string) []*tailLine {
+	t.Helper()
+
+	got := receiveLines(t, tl, len(want))
+	gotSorted := texts(got)
+	wantSorted := append([]string(nil), want...)
+	sort.Strings(gotSorted)
+	sort.Strings(wantSorted)
+	if strings.Join(gotSorted, "\x00") != strings.Join(wantSorted, "\x00") {
+		t.Fatalf("got %q, want %q in any order", texts(got), want)
+	}
+
+	return got
+}
+
+// expectEnd waits for the End marker of source, failing on any text line first.
+func expectEnd(t *testing.T, tl *tailer, source int) {
+	t.Helper()
+
+	select {
+	case line, ok := <-tl.Lines:
+		if !ok {
+			t.Fatalf("Lines closed waiting for End of source %d", source)
 		}
+		if !line.End || line.Source != source {
+			t.Fatalf("got %+v, want End of source %d", line, source)
+		}
+	case <-time.After(testLineTimeout):
+		t.Fatalf("no End for source %d within %s", source, testLineTimeout)
 	}
 }
 
@@ -157,12 +211,14 @@ func TestTailerFollowsARenameWhileBlocked(t *testing.T) {
 	writeFile(t, path, "after-1\nafter-2\n")
 	time.Sleep(10 * testPollInterval)
 
-	expectLines(t, tl, append(before[1:], "after-1", "after-2")...)
+	expectLinesUnordered(t, tl, append(before[1:], "after-1", "after-2")...)
 }
 
-// A writer that has not noticed the rotation keeps appending to the old file
-// through its open handle. Those lines exist nowhere else.
-func TestTailerDrainsLateWritesToTheRotatedFile(t *testing.T) {
+// A writer that has not reopened keeps appending to the old file through its
+// open handle - an application that only reopens its logs when it restarts
+// does until then. Those lines exist nowhere else, and must arrive even though the new
+// file is already being followed.
+func TestTailerDrainsTheRotatedFileWhileFollowingTheNewOne(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "")
 
@@ -175,22 +231,73 @@ func TestTailerDrainsLateWritesToTheRotatedFile(t *testing.T) {
 	defer lateWriter.Close()
 
 	appendFile(t, path, "early\n")
-	expectLines(t, tl, "early")
+	old := expectLines(t, tl, "early")[0].Source
+
+	if err := os.Rename(path, path+".0"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "new-1\n")
+	fresh := expectLines(t, tl, "new-1")[0].Source
+	if fresh == old {
+		t.Fatalf("old and new files share Source %d", old)
+	}
+
+	// The new file is being followed; the old one must still be read.
+	if _, err := lateWriter.WriteString("late\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := expectLines(t, tl, "late")[0].Source; got != old {
+		t.Errorf("late line came from Source %d, want the old file's %d", got, old)
+	}
+
+	appendFile(t, path, "new-2\n")
+	if got := expectLines(t, tl, "new-2")[0].Source; got != fresh {
+		t.Errorf("new-2 came from Source %d, want the new file's %d", got, fresh)
+	}
+}
+
+// Once a rotated file has been quiet for the drain window it is closed, and its
+// End marker tells the consumer to retire whatever it kept for that file.
+func TestTailerRetiresARotatedFileOnceQuiet(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	tl := startTestTailer(t, path, true)
+	appendFile(t, path, "old\n")
+	old := expectLines(t, tl, "old")[0].Source
 
 	if err := os.Rename(path, path+".0"); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, path, "")
 
-	// Let the tailer see the rotation before the late write lands, so this is
-	// a write after detection, inside the drain window.
-	time.Sleep(3 * testPollInterval)
-	if _, err := lateWriter.WriteString("late\n"); err != nil {
+	expectEnd(t, tl, old)
+}
+
+// A rotated file is not retired while it still has unread lines, however long
+// ago the rotation was: quiet means nothing new to read, not time since rename.
+func TestTailerDoesNotRetireARotatedFileWithABacklog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	tl := startTestTailer(t, path, true)
+
+	var backlog []string
+	for i := 0; i < 20; i++ {
+		backlog = append(backlog, fmt.Sprintf("backlog-%d", i))
+	}
+	appendFile(t, path, strings.Join(backlog, "\n")+"\n")
+	old := expectLines(t, tl, backlog[0])[0].Source
+
+	if err := os.Rename(path, path+".0"); err != nil {
 		t.Fatal(err)
 	}
-	appendFile(t, path, "new\n")
+	writeFile(t, path, "")
 
-	expectLines(t, tl, "late", "new")
+	// Hold the consumer well past the drain window, then take the rest.
+	time.Sleep(3 * testDrainWindow)
+	expectLines(t, tl, backlog[1:]...)
+	expectEnd(t, tl, old)
 }
 
 func TestTailerFlushesAnUnterminatedLastLineOfARotatedFile(t *testing.T) {
@@ -206,7 +313,9 @@ func TestTailerFlushesAnUnterminatedLastLineOfARotatedFile(t *testing.T) {
 	}
 	writeFile(t, path, "new\n")
 
-	expectLines(t, tl, "cut-off", "new")
+	// The new file's line can arrive first; the cut-off one waits for the old
+	// file's drain window, since a writer could still finish it.
+	expectLinesUnordered(t, tl, "cut-off", "new")
 }
 
 func TestTailerFollowsDeleteAndRecreate(t *testing.T) {

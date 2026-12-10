@@ -1257,3 +1257,69 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 		dispatchEntry(event, nil, map[string]interface{}{})
 	})
 }
+
+// After a rotation the tailer reads the old and new files side by side, so their
+// lines interleave. Each file must assemble into its own records; a shared
+// aggregator would splice one file's continuation lines into the other's record.
+func TestSourceAggregatorsKeepInterleavedFilesApart(t *testing.T) {
+	out := make(chan FlingEvent, 16)
+	outputs := map[string]interface{}{"test": out}
+	file := FlingInFile{
+		Path:    "/var/log/app.log",
+		Outputs: []string{"test"},
+		Multiline: &FlingMultiline{
+			StartPattern: `^\d{4}-`,
+			Mode:         multilineModeHaltBefore,
+			TimeoutMS:    1000,
+		},
+	}
+	aggregators := newSourceAggregators(file)
+
+	const old, fresh = 0, 1
+	interleaved := []struct {
+		source int
+		text   string
+	}{
+		{old, "2026-07-28 old record"},
+		{fresh, "2026-07-28 new record"},
+		{old, "  old continuation"},
+		{fresh, "  new continuation"},
+	}
+	now := time.Now()
+	for _, line := range interleaved {
+		dispatchLine(&tailLine{Text: line.text, Time: now, Source: line.source},
+			aggregators.forSource(line.source), file, outputs)
+	}
+
+	// The old file finished draining; its record is complete as far as it goes.
+	aggregators.retire(old, file, outputs)
+	if _, ok := aggregators.bySource[old]; ok {
+		t.Error("retired source still has an aggregator")
+	}
+	aggregators.retireAll(file, outputs)
+	close(out)
+
+	var got []string
+	for event := range out {
+		got = append(got, event.JSON["message"].(string))
+	}
+	want := []string{
+		"2026-07-28 old record\n  old continuation",
+		"2026-07-28 new record\n  new continuation",
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("got records %q, want %q", got, want)
+	}
+}
+
+// Every method is a no-op on the nil returned for inputs without multiline, so
+// the worker needs no separate path for them.
+func TestSourceAggregatorsNilIsANoOp(t *testing.T) {
+	var aggregators *sourceAggregators
+	if aggregators.forSource(3) != nil {
+		t.Error("nil sourceAggregators returned an aggregator")
+	}
+	aggregators.idleFlush(time.Now(), FlingInFile{}, nil)
+	aggregators.retire(3, FlingInFile{}, nil)
+	aggregators.retireAll(FlingInFile{}, nil)
+}

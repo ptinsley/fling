@@ -912,7 +912,9 @@ const (
 	// once across rotations.
 	rotationBurst = 1250
 	// Lines written to each rotated file after the rename, through a handle
-	// opened before it - a forked writer that has not noticed the rotation yet.
+	// opened before it - a writer that has not reopened yet. Written twice: once
+	// when fling notices the rotation, and again after the new file's head line
+	// has arrived, when fling is already following the new file.
 	rotationLateLines = 10
 	// What fling logs when it notices a rotation (see drainRotated).
 	rotationDetectedLog = "File rotated, draining"
@@ -975,6 +977,17 @@ func TestRotationIntegration(t *testing.T) {
 		}
 	}
 
+	// The previous generation's lagging writer, still holding the rotated file.
+	var lateWriter *os.File
+	writeLate := func(gen int, kind string) {
+		t.Helper()
+		for seq := 0; seq < rotationLateLines; seq++ {
+			if _, err := lateWriter.WriteString(line(gen, kind, seq) + "\n"); err != nil {
+				t.Fatalf("late write to generation %d's rotated file failed: %v", gen, err)
+			}
+		}
+	}
+
 	for gen := 0; gen <= rotationCount; gen++ {
 		head := line(gen, "seq", 0)
 		appendLines(t, logPath, head)
@@ -983,6 +996,11 @@ func TestRotationIntegration(t *testing.T) {
 		} else {
 			waitArrived(head, fmt.Sprintf("fling stopped following %s after rotation %d of %d; head of the new file",
 				logPath, gen, rotationCount))
+
+			// fling is reading the new file now. The rotated one must still
+			// be read: a writer that has not reopened is still appending.
+			writeLate(gen-1, "after-follow")
+			lateWriter.Close()
 		}
 
 		burst := make([]string, 0, rotationBurst-1)
@@ -996,7 +1014,8 @@ func TestRotationIntegration(t *testing.T) {
 		}
 
 		// The lagging writer opens its handle before the rename and keeps it.
-		lateWriter, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
+		var err error
+		lateWriter, err = os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
 		if err != nil {
 			t.Fatalf("could not open late writer on %s: %v", logPath, err)
 		}
@@ -1023,12 +1042,7 @@ func TestRotationIntegration(t *testing.T) {
 			t.Fatalf("fling never logged %q for rotation %d within %s\nfling output (tail):\n%s",
 				rotationDetectedLog, gen+1, messageWaitTimeout, lastLines(flingOut.String(), 40))
 		}
-		for seq := 0; seq < rotationLateLines; seq++ {
-			if _, err := lateWriter.WriteString(line(gen, "late", seq) + "\n"); err != nil {
-				t.Fatalf("late write to %s failed: %v", rotated, err)
-			}
-		}
-		lateWriter.Close()
+		writeLate(gen, "on-detect")
 	}
 
 	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= len(written) }) {

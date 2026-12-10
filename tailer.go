@@ -17,29 +17,51 @@ import (
 // It replaces github.com/hpcloud/tail, which stalled for good when a file was
 // renamed while its reader was busy: the watcher sent the rename on an
 // unbuffered channel, dropped it when nobody was listening, and exited. Here
-// there is no watcher. One goroutine reads to EOF, sleeps, and then checks the
-// path itself, so a rotation is noticed at the next EOF however long the reader
-// was blocked.
+// there is no watcher. One goroutine reads, sleeps when everything is at EOF,
+// and checks the path itself, so a rotation is noticed on the next pass however
+// long the reader was blocked.
 //
-// On rotation the old file is drained before the new one is opened: read to
-// EOF, then kept open until it has been quiet for drainWindow. Writers that have
-// not noticed the rotation yet - forked processes each reopen on their own
-// schedule - are still appending to the old file, and those lines exist nowhere
-// else.
+// A rotated file is not abandoned. It moves to a draining list and is read
+// alongside the new file until it has been at EOF and quiet for drainWindow.
+// Writers that have not reopened yet keep appending to it, sometimes for
+// minutes: fling's own rotations rename the file, and an
+// application that only reopens its logs when it restarts writes to the
+// renamed file until then. Those lines exist nowhere else.
+//
+// Lines from different files interleave, so each carries the Source it came
+// from, and a file's last delivery is an End marker. A consumer assembling
+// multi-line records keeps one assembler per Source and retires it on End.
 
 const (
-	// tailPollInterval - how long the tailer sleeps at EOF before reading again
-	// and checking the path for rotation or truncation.
+	// tailPollInterval - how long the tailer sleeps once every file is at EOF
+	// before reading again and checking the path for rotation or truncation.
 	tailPollInterval = 250 * time.Millisecond
-	// tailDrainWindow - how quiet a rotated file must be before the tailer stops
-	// reading it and moves to the new file at the path.
-	tailDrainWindow = time.Second
+	// tailDrainWindow - how long a rotated file must sit quiet at EOF before
+	// the tailer stops reading it.
+	tailDrainWindow = 5 * time.Minute
+	// tailReadBatch - the most lines read from one file before moving to the
+	// next, so a busy file cannot starve the others or delay rotation checks.
+	tailReadBatch = 500
 )
 
-// tailLine - one complete line read from the file, without its newline
+// tailLine - one delivery from the tailer. Either a complete line, without its
+// newline, or with End set and no Text, the last delivery for that Source.
 type tailLine struct {
-	Text string
-	Time time.Time
+	Text   string
+	Time   time.Time
+	Source int
+	End    bool
+}
+
+// followedFile - one open file and the read state that belongs to it.
+type followedFile struct {
+	source  int
+	file    *os.File
+	info    os.FileInfo
+	reader  *bufio.Reader
+	partial []byte
+	// lastRead - when bytes last came from this file; drives the drain window.
+	lastRead time.Time
 }
 
 // tailer - follows one path. Lines is unbuffered and is closed only after Stop.
@@ -56,16 +78,15 @@ type tailer struct {
 	stopOnce sync.Once
 
 	// Owned by the run goroutine.
-	file    *os.File
-	info    os.FileInfo
-	reader  *bufio.Reader
-	partial []byte
+	current    *followedFile
+	draining   []*followedFile
+	nextSource int
 }
 
 // newTailer starts following path. With fromStart false the first open seeks to
-// the end, so pre-existing content is skipped; every later open - a rotated-in
-// file, or a path that did not exist yet - reads from the start, since all of
-// that content is new.
+// the end, so content present when fling started is skipped; every later open -
+// a rotated-in file, or a path that did not exist yet - reads from the start,
+// since all of that content is new.
 func newTailer(path string, fromStart bool) *tailer {
 	return startTailer(path, fromStart, tailPollInterval, tailDrainWindow)
 }
@@ -95,50 +116,56 @@ func (t *tailer) Stop() {
 func (t *tailer) run() {
 	defer close(t.done)
 	defer close(t.Lines)
-	defer t.closeFile()
+	defer t.closeAll()
 
 	first := true
 	for {
-		if t.file == nil {
+		if t.current == nil {
 			// Only content that existed when fling started is skipped. If the
 			// first attempt finds nothing, whatever appears later was written
 			// since, and seeking past it would lose it.
 			err := t.open(first)
 			first = false
-			if err != nil {
-				if !errors.Is(err, os.ErrNotExist) {
-					log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Couldn't open file to tail")
-				}
-				if !t.sleep() {
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Couldn't open file to tail")
+			}
+		}
+
+		allAtEOF := true
+
+		if t.current != nil {
+			atEOF, ok := t.read(t.current)
+			if !ok {
+				return
+			}
+			allAtEOF = allAtEOF && atEOF
+		}
+
+		kept := t.draining[:0]
+		for _, f := range t.draining {
+			atEOF, ok := t.read(f)
+			if !ok {
+				return
+			}
+			allAtEOF = allAtEOF && atEOF
+
+			if atEOF && time.Since(f.lastRead) >= t.drainWindow {
+				if !t.retire(f) {
 					return
 				}
 
 				continue
 			}
+			kept = append(kept, f)
 		}
+		t.draining = kept
 
-		if _, ok := t.readAvailable(); !ok {
+		if allAtEOF && !t.sleep() {
 			return
 		}
-		if !t.sleep() {
-			return
-		}
 
-		switch t.check() {
-		case fileRotated:
-			if !t.drainRotated() {
-				return
-			}
-		case fileTruncated:
-			log.WithFields(log.Fields{"path": t.path}).Info("File truncated, reading from the start")
-			if _, err := t.file.Seek(0, io.SeekStart); err != nil {
-				// Can't rewind this handle, so reopen the path from the start.
-				t.closeFile()
-
-				continue
-			}
-			t.reader.Reset(t.file)
-			t.partial = t.partial[:0]
+		if t.current != nil {
+			t.checkCurrent()
 		}
 	}
 }
@@ -164,116 +191,115 @@ func (t *tailer) open(first bool) error {
 		}
 	}
 
-	t.file = file
-	t.info = info
-	t.reader = bufio.NewReader(file)
-	t.partial = t.partial[:0]
+	t.current = &followedFile{
+		source:   t.nextSource,
+		file:     file,
+		info:     info,
+		reader:   bufio.NewReader(file),
+		lastRead: time.Now(),
+	}
+	t.nextSource++
 
 	return nil
 }
 
-func (t *tailer) closeFile() {
-	if t.file != nil {
-		t.file.Close()
-		t.file = nil
+// checkCurrent compares the current file with what is at the path now. A
+// rotated file moves to the draining list and the next pass opens the new one;
+// a truncated one is read again from the start.
+func (t *tailer) checkCurrent() {
+	f := t.current
+
+	current, err := os.Stat(t.path)
+	if err != nil || !os.SameFile(f.info, current) {
+		// Renamed away, deleted, or unreadable: nothing more reaches this file
+		// through the path, but writers holding it open may still append.
+		log.WithFields(log.Fields{"path": t.path}).Info("File rotated, draining the old file while following the new one")
+		f.lastRead = time.Now()
+		t.draining = append(t.draining, f)
+		t.current = nil
+
+		return
 	}
+
+	// The handle's offset is at least everything read so far, and a file is
+	// never smaller than an untouched handle's offset - unless it was truncated
+	// in place (copytruncate).
+	offset, err := f.file.Seek(0, io.SeekCurrent)
+	if err != nil || current.Size() >= offset {
+		return
+	}
+
+	log.WithFields(log.Fields{"path": t.path}).Info("File truncated, reading from the start")
+	if _, err := f.file.Seek(0, io.SeekStart); err != nil {
+		// Can't rewind this handle, so reopen the path from the start.
+		f.file.Close()
+		t.current = nil
+
+		return
+	}
+	f.reader.Reset(f.file)
+	f.partial = f.partial[:0]
 }
 
-// readAvailable sends every complete line up to EOF. An unterminated tail is
+// read sends up to tailReadBatch complete lines from f. An unterminated tail is
 // held back until its newline arrives, so a line caught mid-write is never split
-// in two. It reports whether any bytes were read, and false for ok once stopped.
-func (t *tailer) readAvailable() (readAny bool, ok bool) {
-	for {
-		chunk, err := t.reader.ReadBytes('\n')
+// in two. It reports whether f is at EOF, and false for ok once stopped.
+func (t *tailer) read(f *followedFile) (atEOF bool, ok bool) {
+	for sent := 0; sent < tailReadBatch; sent++ {
+		chunk, err := f.reader.ReadBytes('\n')
 		if len(chunk) > 0 {
-			readAny = true
-			t.partial = append(t.partial, chunk...)
+			f.lastRead = time.Now()
+			f.partial = append(f.partial, chunk...)
 		}
 
-		if err == nil {
-			text := string(bytes.TrimRight(t.partial, "\n"))
-			t.partial = t.partial[:0]
-			if !t.send(text) {
-				return readAny, false
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Error reading tailed file")
 			}
 
-			continue
+			return true, true
 		}
 
-		if !errors.Is(err, io.EOF) {
-			log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Error reading tailed file")
+		text := string(bytes.TrimRight(f.partial, "\n"))
+		f.partial = f.partial[:0]
+		if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
+			return false, false
 		}
-
-		return readAny, true
 	}
+
+	return false, true
 }
 
-// drainRotated reads the rotated file until it has been quiet for drainWindow,
-// sends any unterminated final line - nothing will complete it now - and closes
-// it, so the next pass opens whatever is at the path.
-func (t *tailer) drainRotated() bool {
-	log.WithFields(log.Fields{"path": t.path}).Info("File rotated, draining before following the new file")
+// retire ends a drained file: its unterminated final line, if any, is sent -
+// nothing will complete it now - followed by the End marker.
+func (t *tailer) retire(f *followedFile) bool {
+	defer f.file.Close()
 
-	quietSince := time.Now()
-	for time.Since(quietSince) < t.drainWindow {
-		readAny, ok := t.readAvailable()
-		if !ok {
-			return false
-		}
-		if readAny {
-			quietSince = time.Now()
-		}
-		if !t.sleep() {
+	if len(f.partial) > 0 {
+		text := string(f.partial)
+		f.partial = f.partial[:0]
+		if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
 			return false
 		}
 	}
 
-	if len(t.partial) > 0 {
-		text := string(t.partial)
-		t.partial = t.partial[:0]
-		if !t.send(text) {
-			return false
-		}
-	}
+	log.WithFields(log.Fields{"path": t.path}).Info("Finished draining rotated file")
 
-	t.closeFile()
-
-	return true
+	return t.send(&tailLine{Time: time.Now(), Source: f.source, End: true})
 }
 
-type fileState int
-
-const (
-	fileUnchanged fileState = iota
-	fileRotated
-	fileTruncated
-)
-
-// check compares the open handle with what is at the path now.
-func (t *tailer) check() fileState {
-	current, err := os.Stat(t.path)
-	if err != nil {
-		// Gone, or unreadable: either way nothing more will be written to the
-		// path through this handle's file. Drain it and wait for a new one.
-		return fileRotated
+func (t *tailer) closeAll() {
+	if t.current != nil {
+		t.current.file.Close()
 	}
-	if !os.SameFile(t.info, current) {
-		return fileRotated
+	for _, f := range t.draining {
+		f.file.Close()
 	}
-
-	// At EOF, the handle's offset is everything read so far. A file smaller
-	// than that was truncated in place (copytruncate).
-	offset, err := t.file.Seek(0, io.SeekCurrent)
-	if err == nil && current.Size() < offset {
-		return fileTruncated
-	}
-
-	return fileUnchanged
 }
 
-func (t *tailer) send(text string) bool {
+func (t *tailer) send(line *tailLine) bool {
 	select {
-	case t.Lines <- &tailLine{Text: text, Time: time.Now()}:
+	case t.Lines <- line:
 		return true
 	case <-t.stop:
 		return false
