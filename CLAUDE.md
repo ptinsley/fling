@@ -47,6 +47,12 @@ gcloud components install pubsub-emulator
 - `main_test.go` — white-box unit tests, `package main`, reaches internals.
 - `tailer_test.go` — the file follower in isolation: rotation, truncation,
   partial lines, stop. Fast, no emulator; run with `-race`.
+- `tailer_stress_test.go` — randomized scenarios against a real tailer with a
+  stalling consumer; every line must arrive exactly once and in order per file.
+  6 scenarios by default, 50 in CI. A failure prints its seed: replay it with
+  `FLING_STRESS_SEED=<seed> FLING_STRESS_SCENARIOS=1`. Soak locally with
+  `FLING_STRESS_SCENARIOS=200`. If it fails, the bug is in the tailer unless the
+  scenario breaks one of the limits listed at the top of the file.
 - `integration_test.go` — end-to-end, drives the compiled binary and asserts on
   what landed on the subscription.
 

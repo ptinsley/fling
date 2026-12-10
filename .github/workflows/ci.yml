@@ -22,7 +22,7 @@ jobs:
     # The runner needs a C toolchain for -race; the setup steps below
     # provide Go, the JRE and the Pub/Sub emulator.
     runs-on: self-hosted
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -57,4 +57,9 @@ jobs:
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: go test
-        run: go test -race -count=1 -timeout 15m ./...
+        # The tailer stress test runs 6 random scenarios by default; CI runs
+        # many more, each run from a fresh seed, which the log prints so a
+        # failure can be replayed with FLING_STRESS_SEED.
+        env:
+          FLING_STRESS_SCENARIOS: "50"
+        run: go test -race -count=1 -timeout 30m ./...
