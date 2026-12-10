@@ -19,8 +19,9 @@ import (
 // renamed while its reader was busy: the watcher sent the rename on an
 // unbuffered channel, dropped it when nobody was listening, and exited. Here
 // there is no watcher. One goroutine reads, sleeps when everything is at EOF,
-// and checks the path itself, so a rotation is noticed on the next pass however
-// long the reader was blocked.
+// and checks the path itself - every poll interval, including while it is
+// blocked handing a line to the consumer - so each file rotated in is opened
+// while it is still at the path, however long the consumer takes.
 //
 // A rotated file is not abandoned. It moves to a draining list and is read
 // alongside the new file until it has been at EOF and quiet for drainWindow.
@@ -30,7 +31,9 @@ import (
 //
 // Lines from different files interleave, so each carries the Source it came
 // from, and a file's last delivery is an End marker. A consumer assembling
-// multi-line records keeps one assembler per Source and retires it on End.
+// multi-line records keeps one assembler per Source and retires it on End. A
+// copytruncate ends the old content the same way: End for its Source, and what
+// is written afterwards arrives under a new one.
 
 const (
 	// tailPollInterval - how long the tailer sleeps once every file is at EOF
@@ -103,6 +106,9 @@ const (
 	readAtEOF
 	// readFailed - a read failed; what follows is unknown until one succeeds.
 	readFailed
+	// readDone - finishing, and the file has been read to its target. There
+	// may be more buffered, written after the finish began.
+	readDone
 )
 
 // tailer - follows one path. Lines is unbuffered and is closed only after Stop,
@@ -221,7 +227,7 @@ func (t *tailer) run() {
 		// that a rewind after truncation would discard.
 		current, atEOF := t.current, false
 
-		if current != nil && !t.doneWith(current) {
+		if current != nil {
 			res, ok := t.read(current)
 			if !ok {
 				return
@@ -234,8 +240,8 @@ func (t *tailer) run() {
 		// (see send), so walk a copy and change the list itself only by
 		// identity.
 		for _, f := range slices.Clone(t.draining) {
-			if f == t.current || t.doneWith(f) {
-				continue // re-adopted and read as current, or finished
+			if f == t.current {
+				continue // re-adopted, and read as current
 			}
 			res, ok := t.read(f)
 			if !ok {
@@ -519,15 +525,18 @@ func (t *tailer) restartTruncated(f *followedFile) bool {
 // two - unless it outgrows tailMaxLine, when it ships in pieces of that size. It
 // reports why it stopped, and false for ok once stopped.
 func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
+	if t.doneWith(f) {
+		return readDone, true
+	}
+	f.atEOF = false
+
 	for sent := 0; sent < tailReadBatch; {
-		// ReadSlice rather than ReadBytes: ReadBytes gathers a whole line before
-		// returning, however long it is.
 		if t.doneWith(f) {
-			// Read to its target; anything after that was written after the
-			// finish began.
-			return readAtEOF, true
+			return readDone, true
 		}
 
+		// ReadSlice rather than ReadBytes: ReadBytes gathers a whole line before
+		// returning, however long it is.
 		chunk, err := f.reader.ReadSlice('\n')
 		if len(chunk) > 0 {
 			f.lastRead = time.Now()
@@ -574,7 +583,6 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 
 			return readAtEOF, true
 		default:
-			f.atEOF = false
 			if msg := err.Error(); msg != f.readErr {
 				f.readErr = msg
 				log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Error reading tailed file")
