@@ -640,29 +640,67 @@ func startSubscriber(t *testing.T, launcher string) (host string, got *collector
 func startFling(t *testing.T, bin, configPath, host string, extraArgs ...string) *safeBuffer {
 	t.Helper()
 
-	out, _ := startFlingProcess(t, bin, configPath, host, extraArgs...)
-	return out
+	return startFlingProcess(t, bin, configPath, host, extraArgs...).out
 }
 
+// flingProcess is a running fling. Exactly one goroutine calls Wait, and
+// everyone else - the test and the cleanup alike - learns of the exit through
+// done. Calling Wait twice, or reading ProcessState while Wait runs, is a race.
+type flingProcess struct {
+	cmd  *exec.Cmd
+	out  *safeBuffer
+	done chan struct{}
+	// err is Wait's result. Read it only after done is closed.
+	err error
+}
+
+// processKillTimeout bounds how long cleanup waits for a SIGKILLed fling to be
+// reaped.
+const processKillTimeout = 10 * time.Second
+
 // startFlingProcess is startFling for tests that signal or wait on the process.
-func startFlingProcess(t *testing.T, bin, configPath, host string, extraArgs ...string) (*safeBuffer, *exec.Cmd) {
+// When the test ends, a fling still running is killed and reaped.
+func startFlingProcess(t *testing.T, bin, configPath, host string, extraArgs ...string) *flingProcess {
 	t.Helper()
 
-	out := &safeBuffer{}
-	fling := exec.Command(bin, append([]string{"-c", configPath, "-d"}, extraArgs...)...)
-	fling.Env = append(os.Environ(), "PUBSUB_EMULATOR_HOST="+host)
-	fling.Stdout = out
-	fling.Stderr = out
-	if err := fling.Start(); err != nil {
+	p := &flingProcess{out: &safeBuffer{}, done: make(chan struct{})}
+	p.cmd = exec.Command(bin, append([]string{"-c", configPath, "-d"}, extraArgs...)...)
+	p.cmd.Env = append(os.Environ(), "PUBSUB_EMULATOR_HOST="+host)
+	p.cmd.Stdout = p.out
+	p.cmd.Stderr = p.out
+	if err := p.cmd.Start(); err != nil {
 		t.Fatalf("could not start fling: %v", err)
 	}
+	go func() {
+		p.err = p.cmd.Wait()
+		close(p.done)
+	}()
+
 	t.Cleanup(func() {
-		if fling.Process != nil && fling.ProcessState == nil {
-			_ = fling.Process.Kill()
-			_ = fling.Wait()
+		select {
+		case <-p.done:
+			return
+		default:
+		}
+		_ = p.cmd.Process.Kill()
+		select {
+		case <-p.done:
+		case <-time.After(processKillTimeout):
+			t.Errorf("fling (pid %d) had not exited %s after SIGKILL", p.cmd.Process.Pid, processKillTimeout)
 		}
 	})
-	return out, fling
+	return p
+}
+
+// waitExit waits up to timeout for fling to exit. It reports whether the exit
+// happened in time and, if so, Wait's result.
+func (p *flingProcess) waitExit(timeout time.Duration) (exited bool, err error) {
+	select {
+	case <-p.done:
+		return true, p.err
+	case <-time.After(timeout):
+		return false, nil
+	}
 }
 
 func TestPubSubIntegration(t *testing.T) {
@@ -1266,7 +1304,8 @@ func TestGracefulShutdown(t *testing.T) {
 		t.Fatalf("could not write config: %v", err)
 	}
 
-	flingOut, fling := startFlingProcess(t, bin, configPath, host)
+	fling := startFlingProcess(t, bin, configPath, host)
+	flingOut := fling.out
 	for _, path := range []string{plainPath, multiPath} {
 		if !waitFor(tailReadyTimeout, func() bool { return strings.Contains(flingOut.String(), path) }) {
 			t.Fatalf("fling never reported tailing %s within %s\nfling output (tail):\n%s",
@@ -1289,35 +1328,56 @@ func TestGracefulShutdown(t *testing.T) {
 	appendLines(t, plainPath, backlog...)
 	appendLines(t, multiPath, "START the record in progress", "  its continuation")
 
-	if err := fling.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := fling.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("could not signal fling: %v", err)
 	}
 
-	exited := make(chan error, 1)
-	go func() { exited <- fling.Wait() }()
-	select {
-	case err := <-exited:
-		if err != nil {
-			t.Errorf("fling exited with %v after SIGTERM, want a clean exit\nfling output (tail):\n%s",
-				err, lastLines(flingOut.String(), 20))
-		}
-	case <-time.After(shutdownExitTimeout):
+	exited, exitErr := fling.waitExit(shutdownExitTimeout)
+	if !exited {
 		t.Fatalf("fling had not exited %s after SIGTERM\nfling output (tail):\n%s",
 			shutdownExitTimeout, lastLines(flingOut.String(), 20))
+	}
+	if exitErr != nil {
+		t.Errorf("fling exited with %v after SIGTERM, want a clean exit\nfling output (tail):\n%s",
+			exitErr, lastLines(flingOut.String(), 20))
 	}
 
 	// fling has exited, so everything it published is already on the
 	// subscription; this only waits for delivery to the test's receiver.
-	want := shutdownBacklog + 1
+	wantPlain := append([]string{"shutdown-plain ready"}, backlog...)
 	waitFor(messageWaitTimeout, func() bool {
-		return got.counts()["shutdown-plain"] >= want && got.counts()["shutdown-multiline"] >= 1
+		return got.counts()["shutdown-plain"] >= len(wantPlain) && got.counts()["shutdown-multiline"] >= 1
 	})
 	time.Sleep(settleDelay)
 	stopReceiving()
 
-	if n := got.counts()["shutdown-plain"]; n != want {
-		t.Errorf("got %d of %d plain lines written before SIGTERM\nfling output (tail):\n%s",
-			n, want, lastLines(flingOut.String(), 20))
+	// A count alone would pass a missing line made up for by a duplicate, so
+	// every line written before SIGTERM must have arrived exactly once.
+	seen := make(map[string]int, len(wantPlain))
+	for _, msg := range got.forGenerator("shutdown-plain") {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	var missing, duplicated []string
+	for _, text := range wantPlain {
+		switch seen[text] {
+		case 0:
+			missing = append(missing, text)
+		case 1:
+		default:
+			duplicated = append(duplicated, text)
+		}
+		delete(seen, text)
+	}
+	var unexpected []string
+	for text := range seen {
+		unexpected = append(unexpected, text)
+	}
+	if len(missing) > 0 || len(duplicated) > 0 || len(unexpected) > 0 {
+		t.Errorf("of %d plain lines written before SIGTERM: %d missing (first: %q), %d duplicated (first: %q), "+
+			"%d unexpected (first: %q)\nfling output (tail):\n%s",
+			len(wantPlain), len(missing), firstN(missing, 5), len(duplicated), firstN(duplicated, 5),
+			len(unexpected), firstN(unexpected, 5), lastLines(flingOut.String(), 20))
 	}
 
 	records := got.forGenerator("shutdown-multiline")
