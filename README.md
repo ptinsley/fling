@@ -52,6 +52,10 @@ Lines can still be lost in two cases a polling tailer cannot see:
   Prefer rename rotation.
 - **A rotated file written to after 5 minutes of quiet.** A writer that is silent that long
   after the rotation and then writes to the old file is not seen.
+- **Many rotations during a long output outage.** A rotated file stays open until it has
+  been read to the end, and during an outage nothing is read. If enough rotations happen
+  before outputs recover to exhaust fling's open-file limit, files rotated in after that
+  cannot be opened and are missed.
 
 ## Shutdown
 
