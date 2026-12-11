@@ -2315,6 +2315,18 @@ func TestPubSubConnectionLossLosesNothing(t *testing.T) {
 			"fling output (tail):\n%s",
 			outageSignalTimeout, lastLines(flingOut.String(), 20))
 	}
+	// The outage clock. What it measures is the time since fling's first
+	// refused dial after the backlog was written - not the age of any one
+	// Publish RPC, which the test cannot see from outside. The two are tied,
+	// though, in the direction that matters: that dial happens only because a
+	// publish of the backlog found the connection gone, so the oldest batch
+	// fling is publishing began no later than it. Holding the outage
+	// connLossHold past firstAttempt therefore holds that batch's publish at
+	// least that long, past the client's default 60s timeout. The red check
+	// bears this out: with newPublisher's PublishSettings.Timeout = 0 removed,
+	// this test fails with "Failed to publish message" at about 60s on this
+	// clock. That is what makes it a regression test for the fix, even though
+	// the clock is not the RPC's own.
 	firstAttempt := proxy.refusedTimes()[0]
 
 	// Hold the outage until fling is seen still dialling connLossHold after its
