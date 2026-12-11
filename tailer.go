@@ -979,6 +979,11 @@ type fileRegistry struct {
 	// warned of, and how many have been forgotten since.
 	lastEvictWarn time.Time
 	evictedSince  int
+
+	// readAt - if set, used in place of File.ReadAt to read a fingerprint.
+	// Only tests set it, before any tailer of the group starts, to make the
+	// read fail.
+	readAt func(file *os.File, p []byte, off int64) (int, error)
 }
 
 // heldFile - an open file and the tailer holding it.
@@ -1011,26 +1016,40 @@ type shippedFile struct {
 }
 
 // fingerprint hashes file's first n bytes, read through the descriptor
-// without moving its offset. ok is false if fewer than n could be read.
-func fingerprint(file *os.File, n int64) (sum [sha256.Size]byte, ok bool) {
+// without moving its offset. ok is false if the file holds fewer than n bytes:
+// the read came up short. err is set if the read failed for any other reason -
+// EIO, ESTALE - which says nothing about what the file holds.
+func (r *fileRegistry) fingerprint(file *os.File, n int64) (sum [sha256.Size]byte, ok bool, err error) {
+	readAt := file.ReadAt
+	if r.readAt != nil {
+		readAt = func(p []byte, off int64) (int, error) { return r.readAt(file, p, off) }
+	}
 	buf := make([]byte, n)
-	if _, err := file.ReadAt(buf, 0); err != nil {
-		return sum, false
+	read, err := readAt(buf, 0)
+	if read == len(buf) {
+		return sha256.Sum256(buf), true, nil
+	}
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return sum, false, nil
 	}
 
-	return sha256.Sum256(buf), true
+	return sum, false, err
 }
 
 // matches reports whether the open file described by info is this shipped
 // file: the same inode, at least as long as what was fingerprinted, starting
-// with the same bytes.
-func (s shippedFile) matches(file *os.File, info os.FileInfo) bool {
+// with the same bytes. A file too short to hold the fingerprint is not; a
+// fingerprint that cannot be read is neither verdict, and returns the error.
+func (r *fileRegistry) matches(s shippedFile, file *os.File, info os.FileInfo) (bool, error) {
 	if info.Size() < s.length {
-		return false
+		return false, nil
 	}
-	sum, ok := fingerprint(file, s.length)
+	sum, ok, err := r.fingerprint(file, s.length)
+	if err != nil {
+		return false, err
+	}
 
-	return ok && sum == s.sum
+	return ok && sum == s.sum, nil
 }
 
 func newFileRegistry() *fileRegistry {
@@ -1049,7 +1068,9 @@ func newFileRegistry() *fileRegistry {
 // win, and a file cannot be shipped between the check and the claim.
 //
 // A shipped file's inode holding different content is a new file: it is
-// claimed, and the old record is dropped.
+// claimed, and the old record is dropped. One whose start cannot be read is
+// neither: it is not claimed, the record is kept, and the read error is
+// returned, so the tailer retries it as it would a failed open.
 func (r *fileRegistry) claim(owner *tailer, f *followedFile) error {
 	if r == nil {
 		return nil
@@ -1061,7 +1082,11 @@ func (r *fileRegistry) claim(owner *tailer, f *followedFile) error {
 		return errFileTaken
 	}
 	if s, ok := r.shippedRecord(f.info); ok {
-		if s.matches(f.file, f.info) {
+		same, err := r.matches(s, f.file, f.info)
+		if err != nil {
+			return fmt.Errorf("checking whether the file was already shipped: %w", err)
+		}
+		if same {
 			return errFileShipped
 		}
 		r.forget(s.id)
@@ -1091,7 +1116,9 @@ func (r *fileRegistry) release(f *followedFile) {
 // can never turn up at a path again, and remembering its inode would only
 // mistake the next file given that number for it. A file whose start cannot
 // be read back - it has shrunk since - is not remembered either: what is
-// there now is not what shipped.
+// there now is not what shipped. Nor is one whose start fails to read, which
+// is logged: the glob will read it again from the start if it finds it under
+// another name.
 func (r *fileRegistry) retire(f *followedFile) {
 	if r == nil {
 		return
@@ -1117,7 +1144,12 @@ func (r *fileRegistry) retire(f *followedFile) {
 		return
 	}
 	length := min(f.consumed, fingerprintBytes)
-	sum, ok := fingerprint(f.file, length)
+	sum, ok, err := r.fingerprint(f.file, length)
+	if err != nil {
+		log.WithFields(log.Fields{"path": f.file.Name(), "error": err}).
+			Warn("Couldn't read the start of a shipped file, so it cannot be remembered as shipped; if the glob finds it under another name it will be read again from the start")
+		return
+	}
 	if !ok {
 		return
 	}
@@ -1199,9 +1231,9 @@ func (r *fileRegistry) owns(path string) bool {
 }
 
 // taken reports whether the file at path is not for a new tailer: one in the
-// group holds it, or it is a file the group has shipped. A path that cannot
-// be opened as a regular file is not taken; the tailer started on it will
-// find out for itself.
+// group holds it, or it is a file the group has shipped - or may be, its
+// start failing to read. A path that cannot be opened as a regular file is
+// not taken; the tailer started on it will find out for itself.
 func (r *fileRegistry) taken(path string) bool {
 	if r == nil {
 		return false
@@ -1218,8 +1250,12 @@ func (r *fileRegistry) taken(path string) bool {
 		return true
 	}
 	s, ok := r.shippedRecord(info)
+	if !ok {
+		return false
+	}
+	same, err := r.matches(s, file, info)
 
-	return ok && s.matches(file, info)
+	return err != nil || same
 }
 
 // globWatch - which paths a glob watcher has started tailers for, and which it

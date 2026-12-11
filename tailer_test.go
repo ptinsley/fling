@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -2316,4 +2317,116 @@ func TestTailerFinishReadsToATargetTakenAfterAnEOF(t *testing.T) {
 	tl.Finish()
 	expectLines(t, tl, "b")
 	expectClosed(t, tl)
+}
+
+// failingFingerprints makes registry's fingerprint reads fail with EIO while
+// the returned flag is set. It must be called before any tailer of the group
+// starts.
+func failingFingerprints(registry *fileRegistry) *atomic.Bool {
+	failing := new(atomic.Bool)
+	registry.readAt = func(file *os.File, p []byte, off int64) (int, error) {
+		if failing.Load() {
+			return 0, syscall.EIO
+		}
+		return file.ReadAt(p, off)
+	}
+	return failing
+}
+
+// A shipped file whose start cannot be read right now - EIO, ESTALE - is not
+// thereby a different file. Only a file now shorter than its fingerprint is.
+// While the read fails the file stays taken, a claim on it is refused with an
+// error (not claimed, and not errFileShipped either: nothing has been
+// verified), and the record survives to match once reads work again.
+func TestFileRegistryKeepsAShippedFileThroughAFingerprintReadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "content\n")
+
+	registry := newFileRegistry()
+	failing := failingFingerprints(registry)
+	f := registryFile(t, path)
+	if err := registry.claim(&tailer{}, f); err != nil {
+		t.Fatal(err)
+	}
+	registry.retire(f)
+
+	failing.Store(true)
+	if !registry.taken(path) {
+		t.Error("a shipped file whose start could not be read is not taken")
+	}
+	sibling := registryFile(t, path)
+	if err := registry.claim(&tailer{}, sibling); err == nil || errors.Is(err, errFileShipped) {
+		t.Errorf("claim on a shipped file whose start could not be read: %v, want a read error", err)
+	}
+	if registry.owns(path) {
+		t.Error("a shipped file was claimed while its start could not be read")
+	}
+	if n := shippedCount(registry); n != 1 {
+		t.Errorf("registry remembers %d shipped files after a failed read, want the record kept", n)
+	}
+
+	failing.Store(false)
+	if err := registry.claim(&tailer{}, registryFile(t, path)); !errors.Is(err, errFileShipped) {
+		t.Errorf("claim once reads work again: %v, want errFileShipped", err)
+	}
+}
+
+// A file whose start cannot be read when it is retired cannot be remembered:
+// that is logged rather than skipped silently.
+func TestFileRegistryLogsAFileItCannotRemember(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "content\n")
+
+	registry := newFileRegistry()
+	failing := failingFingerprints(registry)
+	f := registryFile(t, path)
+	if err := registry.claim(&tailer{}, f); err != nil {
+		t.Fatal(err)
+	}
+	logs := recordLogs(t, path)
+	failing.Store(true)
+	registry.retire(f)
+
+	if n := logs.count("Couldn't read the start of a shipped file"); n != 1 {
+		t.Errorf("retiring a file whose start could not be read logged %d warnings, want 1; logged %q", n, logs.messages)
+	}
+	if registry.owns(path) {
+		t.Error("a retired file is still owned")
+	}
+}
+
+// A sibling that finds a shipped file at its path while the file's start
+// cannot be read neither follows it nor replays it from byte 0: the failure is
+// an open error, logged once and retried every poll, and the glob watcher
+// starts no tailer for it. Once reads work again the file is recognised as
+// shipped.
+func TestTailerDoesNotReplayAShippedFileThroughAFingerprintReadError(t *testing.T) {
+	registry := newFileRegistry()
+	failing := failingFingerprints(registry)
+	path1 := shipViaDrain(t, registry, filepath.Join(t.TempDir(), "app.log"))
+
+	failing.Store(true)
+	logs1 := recordLogs(t, path1)
+	sibling := startRegisteredTailer(path1, true, testPollInterval, testDrainWindow, registry)
+	t.Cleanup(sibling.Stop)
+	logs1.waitFor(t, "Couldn't open file to tail", 1)
+	expectNoLine(t, sibling, 10*testPollInterval)
+	if got := newGlobWatch(registry).newPaths([]string{path1}); len(got) != 0 {
+		t.Errorf("glob watcher started %q on a shipped file whose start could not be read, want nothing", got)
+	}
+	if n := logs1.count("Couldn't open file to tail"); n != 1 {
+		t.Errorf("fingerprint read error logged %d times, want once", n)
+	}
+	if n := shippedCount(registry); n != 1 {
+		t.Errorf("registry remembers %d shipped files during the read error, want 1", n)
+	}
+
+	failing.Store(false)
+	logs1.waitFor(t, "File at path is already being read, or was shipped", 1)
+	expectNoLine(t, sibling, 5*testPollInterval)
+	sibling.Finish()
+	expectClosed(t, sibling)
+	if n := logs1.count("Following file"); n != 0 {
+		t.Errorf("sibling followed the shipped file (%d times), want it left alone", n)
+	}
 }
