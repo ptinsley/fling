@@ -1908,6 +1908,8 @@ func TestValidateConfigLineCap(t *testing.T) {
 	}{
 		{"max_line_bytes alone", FlingInFile{Path: "a", MaxLineBytes: 4096}, false},
 		{"negative max_line_bytes", FlingInFile{Path: "a", MaxLineBytes: -1}, true},
+		{"max_line_bytes at Pub/Sub's request limit", FlingInFile{Path: "a", MaxLineBytes: 10_000_000}, false},
+		{"max_line_bytes above Pub/Sub's request limit", FlingInFile{Path: "a", MaxLineBytes: 10_000_001}, true},
 		{"max_line_bytes with multiline: two limits that could disagree",
 			FlingInFile{Path: "a", MaxLineBytes: 4096, Multiline: multiline}, true},
 	}

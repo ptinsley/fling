@@ -454,6 +454,11 @@ func loadConfig(path string) (FlingConfig, error) {
 	return config, parseError
 }
 
+// maxLineBytesLimit - the largest max_line_bytes accepted: Pub/Sub's 10 MB
+// request size limit. A line cap above it only lets lines through that no
+// publish can carry, after holding each of them in memory.
+const maxLineBytesLimit = 10_000_000
+
 // validateConfig - fail at startup on config that would otherwise fail later: a
 // bad multiline block on every line, duplicate output names at shutdown
 func validateConfig(config FlingConfig) error {
@@ -466,6 +471,10 @@ func validateConfig(config FlingConfig) error {
 	for _, file := range files {
 		if file.MaxLineBytes < 0 {
 			return fmt.Errorf("input file %q: max_line_bytes must not be negative", file.Path)
+		}
+		if file.MaxLineBytes > maxLineBytesLimit {
+			return fmt.Errorf("input file %q: max_line_bytes %d is above %d, Pub/Sub's request size limit; a line that long could never be published",
+				file.Path, file.MaxLineBytes, maxLineBytesLimit)
 		}
 		if file.Multiline == nil {
 			continue

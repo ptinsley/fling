@@ -98,7 +98,7 @@ Fling is configured with a JSON file. The top-level structure has three sections
 | `outputs` | []string | List of output names to send lines to |
 | `injections` | []object | Fields to inject into every log line (see below) |
 | `multiline` | object | Join records that span several lines into one event (see [Multi-line Records](#multi-line-records)). Omit for one-event-per-line. |
-| `max_line_bytes` | int | Longest line shipped whole (default 983040, 960 KiB). Not allowed with `multiline`, whose `max_bytes` is the line limit for that input. See [Long lines](#long-lines). |
+| `max_line_bytes` | int | Longest line shipped whole (default 983040, 960 KiB; at most 10000000, Pub/Sub's request limit). Not allowed with `multiline`, whose `max_bytes` is the line limit for that input. See [Long lines](#long-lines). |
 
 ### Long lines
 
