@@ -1732,6 +1732,178 @@ func TestGlobDoesNotRetailARotatedFile(t *testing.T) {
 	}
 }
 
+// globShiftDrainWindow is the drain window TestGlobFollowsLogrotateShifts gives
+// fling through its test-only FLING_TEST_TAIL_DRAIN_WINDOW, so a rotated file's
+// drain ends within the test rather than after five minutes.
+const globShiftDrainWindow = 5 * time.Second
+
+// TestGlobFollowsLogrotateShifts covers logrotate's numbered scheme under an
+// app.log* glob: on each rotation app.log.1 becomes app.log.2 and app.log
+// becomes app.log.1, so every file turns up under name after name. app.log.1
+// already exists at startup, so two workers are running when the first shift
+// moves app.log's file to the name the other worker follows. Then a second
+// shift, and a third once every rotated file's drain has ended, which moves
+// already-shipped files to names the watcher has not seen. Every line must
+// arrive exactly once: no worker may read a file a sibling holds or has
+// shipped.
+func TestGlobFollowsLogrotateShifts(t *testing.T) {
+	launcher := requirePrereqs(t)
+	t.Setenv("FLING_TEST_TAIL_DRAIN_WINDOW", globShiftDrainWindow.String())
+
+	const generator = "glob-shift"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+
+	logPath := filepath.Join(dir, "app.log")
+	numbered := func(n int) string { return fmt.Sprintf("%s.%d", logPath, n) }
+
+	// Fixtures before fling starts; read_from_beginning ships them.
+	var written []string
+	fixture := func(path string, label string) {
+		t.Helper()
+		var body strings.Builder
+		for i := 0; i < 3; i++ {
+			text := fmt.Sprintf("%s %s=%d", generator, label, i)
+			body.WriteString(text + "\n")
+			written = append(written, text)
+		}
+		if err := os.WriteFile(path, []byte(body.String()), 0644); err != nil {
+			t.Fatalf("could not write %s: %v", path, err)
+		}
+	}
+	fixture(numbered(1), "pre-rotated")
+	fixture(logPath, "pre-current")
+
+	configPath := filepath.Join(dir, "config.json")
+	config := fmt.Sprintf(`{
+  "input": {
+    "files": [
+      {
+        "path": %q, "is_glob": true, "glob_interval": 1, "read_from_beginning": true,
+        "outputs": ["test-output"],
+        "injections": [{"field": "generator", "value": %q}]
+      }
+    ]
+  },
+  "output": {
+    "pubsub": [{"name": "test-output", "project": %q, "topic": %q, "auth_file": ""}]
+  }
+}`, logPath+"*", generator, integrationProject, integrationTopic)
+	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
+		t.Fatalf("could not write config: %v", err)
+	}
+
+	flingOut := startFling(t, bin, configPath, host)
+	for _, path := range []string{logPath, numbered(1)} {
+		if !waitFor(tailReadyTimeout, func() bool { return followingFile(flingOut.String(), path) }) {
+			t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+				path, tailReadyTimeout, lastLines(flingOut.String(), 40))
+		}
+	}
+
+	waitAll := func(when string) {
+		t.Helper()
+		if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= len(written) }) {
+			t.Fatalf("%s: got %d of %d lines within %s\nfling output (tail):\n%s",
+				when, got.counts()[generator], len(written), messageWaitTimeout, lastLines(flingOut.String(), 40))
+		}
+	}
+	waitAll("before rotating")
+
+	write := func(path, text string) {
+		t.Helper()
+		file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			t.Fatalf("could not open %s: %v", path, err)
+		}
+		defer file.Close()
+		if _, err := file.WriteString(text + "\n"); err != nil {
+			t.Fatalf("write %q failed: %v", text, err)
+		}
+		written = append(written, text)
+	}
+
+	// shift does what logrotate does, then waits two glob rescans, so the
+	// watcher has certainly seen every new name.
+	rotations := 1 // app.log.1 exists
+	shift := func() {
+		t.Helper()
+		for n := rotations; n >= 1; n-- {
+			if err := os.Rename(numbered(n), numbered(n+1)); err != nil {
+				t.Fatalf("could not shift %s: %v", numbered(n), err)
+			}
+		}
+		if err := os.Rename(logPath, numbered(1)); err != nil {
+			t.Fatalf("could not rotate %s: %v", logPath, err)
+		}
+		if err := os.WriteFile(logPath, nil, 0644); err != nil {
+			t.Fatalf("could not recreate %s: %v", logPath, err)
+		}
+		rotations++
+
+		checksBefore := strings.Count(flingOut.String(), globCheckLog)
+		if !waitFor(globDiscoverTimeout, func() bool {
+			return strings.Count(flingOut.String(), globCheckLog) >= checksBefore+2
+		}) {
+			t.Fatalf("glob watcher did not rescan twice within %s\nfling output (tail):\n%s",
+				globDiscoverTimeout, lastLines(flingOut.String(), 40))
+		}
+	}
+
+	// A writer that has not reopened keeps appending to the old app.log, now
+	// app.log.1 - the very name the second worker follows.
+	lateWriter, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatalf("could not open %s: %v", logPath, err)
+	}
+	defer lateWriter.Close()
+
+	shift()
+	if _, err := lateWriter.WriteString(generator + " late-after-shift-1\n"); err != nil {
+		t.Fatalf("late write failed: %v", err)
+	}
+	written = append(written, generator+" late-after-shift-1")
+	write(logPath, generator+" after-shift-1")
+	waitAll("after the first shift")
+	lateWriter.Close()
+
+	shift()
+	write(logPath, generator+" after-shift-2")
+	waitAll("after the second shift")
+
+	// Every rotated file so far - the original app.log.1, the original
+	// app.log, and the app.log of the first shift - finishes draining and is
+	// retired; only then is the third shift guaranteed to move shipped files.
+	const finishedDraining = `"msg":"Finished draining rotated file"`
+	if !waitFor(globShiftDrainWindow+globDiscoverTimeout, func() bool {
+		return strings.Count(flingOut.String(), finishedDraining) >= 3
+	}) {
+		t.Fatalf("rotated files did not finish draining within %s\nfling output (tail):\n%s",
+			globShiftDrainWindow+globDiscoverTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	shift()
+	write(logPath, generator+" after-shift-3")
+	waitAll("after the third shift")
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	seen := make(map[string]int, len(written))
+	for _, msg := range got.forGenerator(generator) {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	for _, text := range written {
+		if seen[text] != 1 {
+			t.Errorf("%q arrived %d times, want exactly once", text, seen[text])
+		}
+	}
+	if len(seen) != len(written) {
+		t.Errorf("got %d distinct lines, want %d", len(seen), len(written))
+	}
+}
+
 // --- Pub/Sub outage ----------------------------------------------------------
 
 const (

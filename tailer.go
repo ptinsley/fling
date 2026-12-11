@@ -205,7 +205,16 @@ type tailer struct {
 //
 // maxLine is the line cap; zero or less means tailMaxLine.
 func newTailer(path string, fromStart bool, maxLine int, registry *fileRegistry) *tailer {
-	t := newTailerState(path, fromStart, tailPollInterval, tailDrainWindow, registry)
+	drain := tailDrainWindow
+	// Test-only: the end-to-end glob tests need a rotated file's drain to end
+	// within the test, not after five minutes. Not a supported setting, and
+	// read only when set.
+	if env := os.Getenv("FLING_TEST_TAIL_DRAIN_WINDOW"); env != "" {
+		if d, err := time.ParseDuration(env); err == nil && d > 0 {
+			drain = d
+		}
+	}
+	t := newTailerState(path, fromStart, tailPollInterval, drain, registry)
 	if maxLine > 0 {
 		t.maxLine = maxLine
 	}
@@ -322,7 +331,7 @@ func (t *tailer) run() {
 			if f != t.current && res == readAtEOF && time.Since(f.lastRead) >= t.drainWindow {
 				t.removeDraining(f)
 				log.WithFields(log.Fields{"path": t.path}).Info("Finished draining rotated file")
-				if !t.retire(f) {
+				if !t.retire(f, true) {
 					return
 				}
 			}
@@ -472,6 +481,17 @@ func (t *tailer) openCurrent() {
 		// seeking past it would lose it.
 		t.skipExisting = false
 		t.openErr = ""
+	case errors.Is(err, errFileTaken):
+		// Another tailer of the group has this file, or has shipped it: after
+		// logrotate shifts app.log to app.log.1, the tailer on app.log.1 finds
+		// its sibling's file. Nothing is wrong and nothing is pending here;
+		// keep watching the path for a file of its own, all of which will
+		// have been written since startup.
+		t.skipExisting = false
+		if msg := err.Error(); msg != t.openErr {
+			t.openErr = msg
+			log.WithFields(log.Fields{"path": t.path}).Info("File at path is already being read under another name, or has shipped; waiting for a new file there")
+		}
 	default:
 		t.openFailed = true
 		if msg := err.Error(); msg != t.openErr {
@@ -536,25 +556,33 @@ func (t *tailer) open() error {
 		}
 	}
 
-	var offset int64
+	f := &followedFile{
+		source:   t.nextSource,
+		file:     file,
+		info:     info,
+		reader:   bufio.NewReader(file),
+		lastRead: time.Now(),
+	}
+	// Claimed by what was opened, not by what the path said a moment ago, and
+	// atomically: a sibling holding this file, or one that has shipped it,
+	// keeps it. Reading it here would ship it twice.
+	if err := t.registry.claim(t, f); err != nil {
+		file.Close()
+
+		return err
+	}
+
 	if t.skipExisting {
-		if offset, err = file.Seek(0, io.SeekEnd); err != nil {
+		if f.consumed, err = file.Seek(0, io.SeekEnd); err != nil {
+			t.registry.release(f)
 			file.Close()
 
 			return err
 		}
 	}
 
-	t.current = &followedFile{
-		source:   t.nextSource,
-		file:     file,
-		info:     info,
-		reader:   bufio.NewReader(file),
-		lastRead: time.Now(),
-		consumed: offset,
-	}
+	t.current = f
 	t.nextSource++
-	t.registry.add(t.current)
 	log.WithFields(log.Fields{"path": t.path}).Info("Following file")
 
 	return nil
@@ -639,7 +667,7 @@ func (t *tailer) restartTruncated(f *followedFile) bool {
 		// Finishing or not, the path needs opening again.
 		t.reconciled = false
 
-		return t.retire(f)
+		return t.retire(f, false)
 	}
 
 	oldSource := f.source
@@ -781,9 +809,17 @@ func (f *followedFile) resetPartial() {
 
 // retire ends a file that will not be read again: its unterminated final line,
 // if any, is sent - nothing will complete it now - followed by the End marker.
-func (t *tailer) retire(f *followedFile) bool {
+// shipped says whether everything in it has been read, as for a rotated file
+// whose drain has ended; the group then remembers it so no sibling reads it
+// again. Either way the file leaves the registry before End is sent, so a
+// consumer acting on End sees the registry's final word.
+func (t *tailer) retire(f *followedFile, shipped bool) bool {
 	defer f.file.Close()
-	defer t.registry.remove(f)
+	if shipped {
+		t.registry.retire(f)
+	} else {
+		t.registry.release(f)
+	}
 
 	if text, ok := f.takePartial(); ok {
 		if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
@@ -809,50 +845,125 @@ func (t *tailer) flushPartials() {
 }
 
 func (t *tailer) closeAll() {
-	if t.current != nil {
-		t.current.file.Close()
-		t.registry.remove(t.current)
-	}
-	for _, f := range t.draining {
+	for _, f := range t.files() {
 		f.file.Close()
-		t.registry.remove(f)
+		t.registry.release(f)
 	}
 }
 
-// fileRegistry - the files a group of tailers holds open, current and draining.
-// A glob watcher shares one with the tailers it starts: after app.log is
-// rotated to app.log.1, a pattern like app.log* matches app.log.1 as a new
-// path, but the tailer that followed app.log is still draining that very file,
-// and a second tailer on it would ship its content twice. Every method is a
-// no-op on nil.
+// errFileTaken - the file belongs to another tailer of the group, or has
+// already been shipped by one.
+var errFileTaken = errors.New("file is already being read under another name, or has shipped")
+
+// registryMaxShipped - how many shipped files a registry remembers. Each is a
+// few dozen bytes. It needs to cover the rotated files a glob still matches,
+// which logrotate's rotate count or an age-based cleanup keeps far below this.
+const registryMaxShipped = 4096
+
+// fileRegistry - the files a group of tailers - one glob input's - holds open,
+// current and draining, and the files they have finished with. A pattern like
+// app.log* matches each name a file is rotated to, and logrotate shifts the
+// numbered names along on every rotation, so the same file turns up under
+// name after name. Whichever tailer opened it first owns it until it is
+// retired, and after that it is remembered as shipped; no other tailer in the
+// group reads it, so its content ships once. Every method is a no-op on nil,
+// which a tailer for a single path uses.
 type fileRegistry struct {
-	mu    sync.Mutex
-	files map[*followedFile]os.FileInfo
+	mu   sync.Mutex
+	open map[*followedFile]heldFile
+	// shipped - oldest first, at most maxShipped long.
+	shipped    []shippedFile
+	maxShipped int
+}
+
+// heldFile - an open file and the tailer holding it.
+type heldFile struct {
+	info  os.FileInfo
+	owner *tailer
+}
+
+// shippedFile - a file read to the end, as it was then. A file of the same
+// identity whose size or modification time differs is not taken for it: the
+// inode may have been reused for new content, or the file written to since.
+type shippedFile struct {
+	info    os.FileInfo
+	size    int64
+	modTime time.Time
 }
 
 func newFileRegistry() *fileRegistry {
-	return &fileRegistry{files: map[*followedFile]os.FileInfo{}}
+	return &fileRegistry{open: map[*followedFile]heldFile{}, maxShipped: registryMaxShipped}
 }
 
-func (r *fileRegistry) add(f *followedFile) {
+// claim records f, freshly opened, as owner's - unless another tailer of the
+// group holds the same file, or it matches one already shipped, when it
+// returns errFileTaken. Checking and recording happen under one lock, so two
+// siblings opening the same file at once cannot both win.
+func (r *fileRegistry) claim(owner *tailer, f *followedFile) error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for _, held := range r.open {
+		if held.owner != owner && os.SameFile(held.info, f.info) {
+			return errFileTaken
+		}
+	}
+	if r.wasShipped(f.info) {
+		return errFileTaken
+	}
+	r.open[f] = heldFile{info: f.info, owner: owner}
+
+	return nil
+}
+
+// release stops holding f without counting it as shipped: the tailer is
+// exiting, or the file is being reopened.
+func (r *fileRegistry) release(f *followedFile) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.files[f] = f.info
+	delete(r.open, f)
 }
 
-func (r *fileRegistry) remove(f *followedFile) {
+// retire stops holding f and remembers it as shipped, as it is now.
+func (r *fileRegistry) retire(f *followedFile) {
 	if r == nil {
 		return
 	}
+	record := shippedFile{info: f.info, size: f.info.Size(), modTime: f.info.ModTime()}
+	if info, err := f.file.Stat(); err == nil {
+		record = shippedFile{info: info, size: info.Size(), modTime: info.ModTime()}
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.files, f)
+	delete(r.open, f)
+	if len(r.shipped) >= r.maxShipped {
+		n := copy(r.shipped, r.shipped[len(r.shipped)-r.maxShipped+1:])
+		clear(r.shipped[n:])
+		r.shipped = r.shipped[:n]
+	}
+	r.shipped = append(r.shipped, record)
 }
 
-// owns reports whether a tailer in the group already holds the file at path.
+// wasShipped reports whether info is a file already shipped, unchanged since.
+// The caller holds mu.
+func (r *fileRegistry) wasShipped(info os.FileInfo) bool {
+	for _, s := range r.shipped {
+		if os.SameFile(s.info, info) && s.size == info.Size() && s.modTime.Equal(info.ModTime()) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// owns reports whether a tailer in the group holds the file at path open.
 func (r *fileRegistry) owns(path string) bool {
 	if r == nil {
 		return false
@@ -864,13 +975,85 @@ func (r *fileRegistry) owns(path string) bool {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, held := range r.files {
-		if os.SameFile(held, info) {
+	for _, held := range r.open {
+		if os.SameFile(held.info, info) {
 			return true
 		}
 	}
 
 	return false
+}
+
+// taken reports whether the file described by info is not for a new tailer:
+// one in the group holds it, or it has shipped.
+func (r *fileRegistry) taken(info os.FileInfo) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, held := range r.open {
+		if os.SameFile(held.info, info) {
+			return true
+		}
+	}
+
+	return r.wasShipped(info)
+}
+
+// globWatch - which paths a glob watcher has started tailers for, and which it
+// skipped because their file was taken. A skipped path is skipped only for the
+// file it had: once a different file is there, the path is considered afresh.
+type globWatch struct {
+	registry *fileRegistry
+	watched  map[string]bool
+	skipped  map[string]os.FileInfo
+}
+
+func newGlobWatch(registry *fileRegistry) *globWatch {
+	return &globWatch{registry: registry, watched: map[string]bool{}, skipped: map[string]os.FileInfo{}}
+}
+
+// newPaths takes the paths a scan matched and returns those to start a tailer
+// on: not started before, and holding a file no tailer of the group holds or
+// has shipped. A path that cannot be statted is left for the next scan.
+func (w *globWatch) newPaths(paths []string) []string {
+	var start []string
+	matched := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		matched[path] = true
+		if w.watched[path] {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if prev, ok := w.skipped[path]; ok && os.SameFile(prev, info) {
+			continue
+		}
+		if w.registry.taken(info) {
+			// A file rotated to a name the pattern also matches: the tailer
+			// that followed it is draining it, or already has.
+			w.skipped[path] = info
+			log.WithFields(log.Fields{"path": path}).Debug("Glob matched a file already being read under another name, skipping")
+
+			continue
+		}
+		delete(w.skipped, path)
+		w.watched[path] = true
+		start = append(start, path)
+	}
+
+	// Forget skipped paths that no longer match, so the map tracks what is
+	// there rather than every name ever seen.
+	for path := range w.skipped {
+		if !matched[path] {
+			delete(w.skipped, path)
+		}
+	}
+
+	return start
 }
 
 // send hands line to the consumer, returning false once stopped. It keeps an

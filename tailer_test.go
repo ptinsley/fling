@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1404,8 +1405,10 @@ func TestTailerFinishDoesNotTreatAReadErrorAsEOF(t *testing.T) {
 
 // A glob watcher asks the registry before starting a tailer on a newly matched
 // path. A file rotated to a name the glob matches must read as owned for as
-// long as the tailer that followed it is still draining it, and as free once
-// that tailer has retired it.
+// long as the tailer that followed it is still draining it. Once that tailer
+// has retired it, it is no longer owned but is remembered as shipped - and
+// both are already true by the time End arrives, so a caller acting on End
+// sees the registry's final word.
 func TestTailerRegistryOwnsAFileWhileItDrains(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "")
@@ -1439,13 +1442,253 @@ func TestTailerRegistryOwnsAFileWhileItDrains(t *testing.T) {
 	if registry.owns(rotated) {
 		t.Error("registry still owns the rotated file after it was retired")
 	}
+	if !registry.taken(statFile(t, rotated)) {
+		t.Error("registry does not remember the retired file as shipped")
+	}
+}
+
+func statFile(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+// registryFile opens path as a tailer would, for claiming in a registry.
+func registryFile(t *testing.T, path string) *followedFile {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { file.Close() })
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &followedFile{file: file, info: info}
+}
+
+// A file is held by one tailer of a group at a time: a sibling's claim on the
+// same file - under any name - is refused until the holder lets go.
+func TestFileRegistryClaimIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.log")
+	writeFile(t, path, "content\n")
+	if err := os.Link(path, filepath.Join(dir, "app.log.1")); err != nil {
+		t.Fatal(err)
+	}
+
+	registry := newFileRegistry()
+	a, b := &tailer{}, &tailer{}
+	held := registryFile(t, path)
+	if err := registry.claim(a, held); err != nil {
+		t.Fatalf("first claim refused: %v", err)
+	}
+	if err := registry.claim(b, registryFile(t, filepath.Join(dir, "app.log.1"))); !errors.Is(err, errFileTaken) {
+		t.Errorf("sibling's claim on the same file: %v, want errFileTaken", err)
+	}
+	again := registryFile(t, path)
+	if err := registry.claim(a, again); err != nil {
+		t.Errorf("holder's own second claim refused: %v", err)
+	}
+	if !registry.taken(statFile(t, path)) {
+		t.Error("a held file is not taken")
+	}
+
+	registry.release(held)
+	registry.release(again)
+	if registry.taken(statFile(t, path)) {
+		t.Error("a released file, never shipped, is still taken")
+	}
+	if err := registry.claim(b, registryFile(t, path)); err != nil {
+		t.Errorf("claim after release refused: %v", err)
+	}
+}
+
+// A retired file has shipped; it stays taken after its tailer lets go, so a
+// later rename into a name the glob matches does not ship it again. Taken
+// means the same content, though: the same inode with a different size or
+// modification time - reused, or written since - is not mistaken for it.
+func TestFileRegistryRemembersShippedFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "content\n")
+
+	registry := newFileRegistry()
+	a, b := &tailer{}, &tailer{}
+	f := registryFile(t, path)
+	if err := registry.claim(a, f); err != nil {
+		t.Fatal(err)
+	}
+	registry.retire(f)
+
+	if registry.owns(path) {
+		t.Error("a retired file is still owned")
+	}
+	if !registry.taken(statFile(t, path)) {
+		t.Error("a retired file is not remembered as shipped")
+	}
+	if err := registry.claim(b, registryFile(t, path)); !errors.Is(err, errFileTaken) {
+		t.Errorf("claim on a shipped file: %v, want errFileTaken", err)
+	}
+
+	appendFile(t, path, "different content now\n")
+	if registry.taken(statFile(t, path)) {
+		t.Error("a file whose size changed since it shipped is still taken")
+	}
+}
+
+// Shipped files are remembered up to a bound, oldest forgotten first.
+func TestFileRegistryBoundsWhatItRemembers(t *testing.T) {
+	dir := t.TempDir()
+	registry := newFileRegistry()
+	registry.maxShipped = 2
+	owner := &tailer{}
+
+	var paths []string
+	for i := 0; i < 3; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("app.log.%d", i))
+		writeFile(t, path, "content\n")
+		paths = append(paths, path)
+		f := registryFile(t, path)
+		if err := registry.claim(owner, f); err != nil {
+			t.Fatal(err)
+		}
+		registry.retire(f)
+	}
+
+	if registry.taken(statFile(t, paths[0])) {
+		t.Error("the oldest shipped file is still remembered past the bound")
+	}
+	for _, path := range paths[1:] {
+		if !registry.taken(statFile(t, path)) {
+			t.Errorf("%s forgotten within the bound", filepath.Base(path))
+		}
+	}
 }
 
 func TestFileRegistryNilIsANoOp(t *testing.T) {
 	var registry *fileRegistry
-	registry.add(&followedFile{})
-	registry.remove(&followedFile{})
-	if registry.owns(t.TempDir()) {
-		t.Error("nil registry owns something")
+	path := filepath.Join(t.TempDir(), "x")
+	writeFile(t, path, "")
+	f := registryFile(t, path)
+	if err := registry.claim(&tailer{}, f); err != nil {
+		t.Errorf("nil registry refused a claim: %v", err)
+	}
+	registry.release(f)
+	registry.retire(f)
+	if registry.owns(f.file.Name()) || registry.taken(f.info) {
+		t.Error("nil registry holds something")
+	}
+}
+
+// logrotate shifting numbered files: app.log.1 becomes app.log.2 and app.log
+// becomes app.log.1. The tailer that followed app.log.1 now finds, at its path,
+// the file its sibling on app.log is draining. Opening it would read it again
+// from the start, and ship every late write to it twice; it must leave it to
+// the sibling and keep watching its path.
+func TestTailerDoesNotOpenAFileASiblingHolds(t *testing.T) {
+	dir := t.TempDir()
+	path, path1, path2 := filepath.Join(dir, "app.log"), filepath.Join(dir, "app.log.1"), filepath.Join(dir, "app.log.2")
+	writeFile(t, path, "a-1\n")
+	writeFile(t, path1, "older-1\n")
+
+	registry := newFileRegistry()
+	logs1 := recordLogs(t, path1)
+	main := startRegisteredTailer(path, true, testPollInterval, time.Hour, registry)
+	t.Cleanup(main.Stop)
+	one := startRegisteredTailer(path1, true, testPollInterval, time.Hour, registry)
+	t.Cleanup(one.Stop)
+	expectLines(t, main, "a-1")
+	expectLines(t, one, "older-1")
+
+	lateWriter, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lateWriter.Close()
+
+	if err := os.Rename(path1, path2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path1); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "a2-1\n")
+	logs1.waitFor(t, "File rotated", 1)
+	logs1.waitFor(t, "File at path is already", 1)
+
+	if _, err := lateWriter.WriteString("late\n"); err != nil {
+		t.Fatal(err)
+	}
+	expectLinesUnordered(t, main, "a2-1", "late")
+	expectNoLine(t, one, 10*testPollInterval)
+}
+
+// Once a rotated file's drain has ended it has shipped. A tailer that later
+// finds it at its path - logrotate shifting it on, long after - must not read
+// it again.
+func TestTailerDoesNotReopenAShippedFile(t *testing.T) {
+	dir := t.TempDir()
+	path, path1 := filepath.Join(dir, "app.log"), filepath.Join(dir, "app.log.1")
+	writeFile(t, path, "a-1\n")
+
+	registry := newFileRegistry()
+	main := startRegisteredTailer(path, true, testPollInterval, testShortDrainWindow, registry)
+	t.Cleanup(main.Stop)
+	old := expectLines(t, main, "a-1")[0].Source
+
+	if err := os.Rename(path, path1); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "")
+	expectEnd(t, main, old)
+
+	logs1 := recordLogs(t, path1)
+	one := startRegisteredTailer(path1, true, testPollInterval, testDrainWindow, registry)
+	t.Cleanup(one.Stop)
+	logs1.waitFor(t, "File at path is already", 1)
+	expectNoLine(t, one, 10*testPollInterval)
+}
+
+// The glob watcher skips a matched path whose file a tailer of its group holds
+// or has shipped - but only that file. A different file later at the same name
+// is new, and gets a tailer.
+func TestGlobWatchReconsidersASkippedPathWhenItsFileChanges(t *testing.T) {
+	dir := t.TempDir()
+	path, path1 := filepath.Join(dir, "app.log"), filepath.Join(dir, "app.log.1")
+	writeFile(t, path, "")
+
+	registry := newFileRegistry()
+	watch := newGlobWatch(registry)
+	if got := watch.newPaths([]string{path}); len(got) != 1 || got[0] != path {
+		t.Fatalf("first scan started %q, want [%s]", got, path)
+	}
+	tl := startRegisteredTailer(path, true, testPollInterval, time.Hour, registry)
+	t.Cleanup(tl.Stop)
+	waitForOpen(t, tl)
+
+	logs := recordLogs(t, path)
+	if err := os.Rename(path, path1); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "")
+	logs.waitFor(t, "Following file", 1)
+
+	for i := 0; i < 2; i++ {
+		if got := watch.newPaths([]string{path, path1}); len(got) != 0 {
+			t.Fatalf("scan %d after the rotation started %q, want nothing: app.log.1 is being drained", i, got)
+		}
+	}
+
+	// A genuinely new file at app.log.1.
+	if err := os.Rename(path1, filepath.Join(dir, "elsewhere")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path1, "new\n")
+	if got := watch.newPaths([]string{path, path1}); len(got) != 1 || got[0] != path1 {
+		t.Errorf("scan after a new file appeared at app.log.1 started %q, want [%s]", got, path1)
 	}
 }

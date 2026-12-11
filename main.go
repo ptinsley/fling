@@ -869,9 +869,12 @@ func fileInGlobWatcher(file FlingInFile, outputs *router, life *lifecycle) {
 	if file.GlobInterval == 0 {
 		file.GlobInterval = 30
 	}
-	watchedPaths := make(map[string]bool)
 	var globPattern = file.Path
+	// The workers of one glob share a registry: a file rotated to a name the
+	// pattern also matches is read once, by whichever worker had it first,
+	// and not again under its new name - while it drains or after.
 	registry := newFileRegistry()
+	watch := newGlobWatch(registry)
 
 	for {
 		log.WithFields(log.Fields{
@@ -879,24 +882,9 @@ func fileInGlobWatcher(file FlingInFile, outputs *router, life *lifecycle) {
 		}).Debug("Checking for new files in glob")
 
 		paths, _ := filepath.Glob(globPattern)
-		for _, path := range paths {
+		for _, path := range watch.newPaths(paths) {
 			file.Path = path
-
-			if _, exists := watchedPaths[file.Path]; !exists {
-				watchedPaths[file.Path] = true
-
-				// A name a tailer here already holds is a file rotated to a
-				// name the pattern also matches. That tailer is draining it;
-				// it is marked watched so it is not picked up once the drain
-				// ends either, since its content has shipped.
-				if registry.owns(file.Path) {
-					log.WithFields(log.Fields{"path": file.Path}).Debug("Glob matched a file already being read under another name, skipping")
-
-					continue
-				}
-
-				startFileWorker(file, outputs, life, registry)
-			}
+			startFileWorker(file, outputs, life, registry)
 		}
 
 		select {
