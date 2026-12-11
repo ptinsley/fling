@@ -1924,8 +1924,8 @@ func TestValidateConfigLineCap(t *testing.T) {
 	}{
 		{"max_line_bytes alone", FlingInFile{Path: "a", MaxLineBytes: 4096}, false},
 		{"negative max_line_bytes", FlingInFile{Path: "a", MaxLineBytes: -1}, true},
-		{"max_line_bytes at Pub/Sub's request limit", FlingInFile{Path: "a", MaxLineBytes: 10_000_000}, false},
-		{"max_line_bytes above Pub/Sub's request limit", FlingInFile{Path: "a", MaxLineBytes: 10_000_001}, true},
+		{"max_line_bytes at the 960 KiB ceiling", FlingInFile{Path: "a", MaxLineBytes: 983040}, false},
+		{"max_line_bytes above the 960 KiB ceiling", FlingInFile{Path: "a", MaxLineBytes: 983041}, true},
 		{"max_line_bytes with multiline: two limits that could disagree",
 			FlingInFile{Path: "a", MaxLineBytes: 4096, Multiline: multiline}, true},
 	}
@@ -2139,15 +2139,15 @@ func TestMultilineTruncatedLoneLineIsTruncatedNotOversized(t *testing.T) {
 }
 
 // multiline's max_bytes is the input's line cap, so it gets the same bound as
-// max_line_bytes: a cap above Pub/Sub's request limit only admits lines no
-// publish can carry, after holding each of them in memory.
+// max_line_bytes: 960 KiB, so no line fails to fit a default 1 MiB NATS
+// message once wrapped in its event.
 func TestValidateConfigBoundsMultilineMaxBytes(t *testing.T) {
 	for _, test := range []struct {
 		maxBytes int
 		wantErr  bool
 	}{
-		{10_000_000, false},
-		{10_000_001, true},
+		{983040, false},
+		{983041, true},
 	} {
 		multiline := &FlingMultiline{StartPattern: "^x", Mode: multilineModeHaltBefore, TimeoutMS: 500, MaxBytes: test.maxBytes}
 		err := validateConfig(FlingConfig{Input: FlingInput{Files: []FlingInFile{{Path: "a", Multiline: multiline}}}})

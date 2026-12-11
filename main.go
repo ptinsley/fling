@@ -461,10 +461,11 @@ func loadConfig(path string) (FlingConfig, error) {
 	return config, parseError
 }
 
-// maxLineBytesLimit - the largest max_line_bytes accepted: Pub/Sub's 10 MB
-// request size limit. A line cap above it only lets lines through that no
-// publish can carry, after holding each of them in memory.
-const maxLineBytesLimit = 10_000_000
+// maxLineBytesLimit - the largest line cap an input may set, through
+// max_line_bytes or multiline's max_bytes: the tailer's default cap, 960 KiB.
+// No configuration can then produce a line that does not fit a default 1 MiB
+// NATS message, with 64 KiB to spare for the JSON envelope and escaping.
+const maxLineBytesLimit = tailMaxLine
 
 // validateConfig - fail at startup on config that would otherwise fail later: a
 // bad multiline block on every line, duplicate output names at shutdown
@@ -480,7 +481,7 @@ func validateConfig(config FlingConfig) error {
 			return fmt.Errorf("input file %q: max_line_bytes must not be negative", file.Path)
 		}
 		if file.MaxLineBytes > maxLineBytesLimit {
-			return fmt.Errorf("input file %q: max_line_bytes %d is above %d, Pub/Sub's request size limit; a line that long could never be published",
+			return fmt.Errorf("input file %q: max_line_bytes %d is above %d (960 KiB): a line that long, once wrapped in its event, would not fit a default 1 MiB NATS message",
 				file.Path, file.MaxLineBytes, maxLineBytesLimit)
 		}
 		if file.Multiline == nil {
@@ -491,7 +492,7 @@ func validateConfig(config FlingConfig) error {
 		}
 		// max_bytes is this input's line cap, so it is bounded the same way.
 		if file.Multiline.MaxBytes > maxLineBytesLimit {
-			return fmt.Errorf("input file %q: multiline max_bytes %d is above %d, Pub/Sub's request size limit; a record that long could never be published",
+			return fmt.Errorf("input file %q: multiline max_bytes %d is above %d (960 KiB): a line that long, once wrapped in its event, would not fit a default 1 MiB NATS message",
 				file.Path, file.Multiline.MaxBytes, maxLineBytesLimit)
 		}
 

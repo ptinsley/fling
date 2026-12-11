@@ -106,7 +106,7 @@ Fling is configured with a JSON file. The top-level structure has three sections
 | `outputs` | []string | List of output names to send lines to |
 | `injections` | []object | Fields to inject into every log line (see below) |
 | `multiline` | object | Join records that span several lines into one event (see [Multi-line Records](#multi-line-records)). Omit for one-event-per-line. |
-| `max_line_bytes` | int | Longest line shipped whole (default 983040, 960 KiB; at most 10000000, Pub/Sub's request limit). Not allowed with `multiline`, whose `max_bytes` is the line limit for that input. See [Long lines](#long-lines). |
+| `max_line_bytes` | int | Longest line shipped whole (default and maximum 983040, 960 KiB, so a line always fits a default 1 MiB NATS message). Not allowed with `multiline`, whose `max_bytes` is the line limit for that input. See [Long lines](#long-lines). |
 
 ### Long lines
 
@@ -119,8 +119,10 @@ On an `is_json` input a cut line is not parsed, since its end is missing; it shi
 minimal event instead: `message` holds the raw cut-off text, alongside the flag, `@timestamp`,
 `fling.source` and the input's injections.
 
-The 960 KiB default leaves 64 KiB of a 1 MiB message for the JSON fling wraps around a line,
-which fits a default NATS message and is a tenth of Pub/Sub's 10 MB limit.
+The limit defaults to 960 KiB, and that is also the most either setting accepts: a larger value
+fails at startup. 960 KiB leaves 64 KiB of a 1 MiB message for the JSON fling wraps around a
+line, so no configuration can produce a line that does not fit a default NATS message (and it
+is a tenth of Pub/Sub's 10 MB limit).
 
 On a `multiline` input the limit is `max_bytes`, so a cut line always fills its record: the
 record carrying it is flagged `line_truncated`, and the continuation lines after it arrive as
@@ -157,7 +159,7 @@ Lines are joined with `\n` and the event is timestamped from its **first** line.
 | `mode` | string | **(required)** One of the four modes below |
 | `timeout_ms` | int | **(required)** Emit a record after this long without a new line. Without it, the last record of an idle file would never ship |
 | `max_lines` | int | Force-emit after this many lines (default: 500) |
-| `max_bytes` | int | Force-emit at this size, and the line limit for the input (default: 262144; at most 10000000, Pub/Sub's request limit) |
+| `max_bytes` | int | Force-emit at this size, and the line limit for the input (default: 262144; at most 983040, 960 KiB, as for `max_line_bytes`; see [Long lines](#long-lines)) |
 
 Modes match [Vector's file source](https://vector.dev/docs/reference/configuration/sources/file/),
 so a pattern can move between the two without reinterpretation:
