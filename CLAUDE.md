@@ -1,7 +1,8 @@
 # Working in this repo
 
 fling tails log files and ships events to Pub/Sub, BigQuery, Elasticsearch or a
-logger. One Go module, one package: `main.go` plus its tests at the repo root.
+logger. One Go module, one package at the repo root: `main.go`, `tailer.go` (the
+file follower, owned in-tree rather than a library) and their tests.
 
 ## Formatting
 
@@ -22,8 +23,12 @@ tools, not ones written by a script or a `go` command.
 
 ## Tests
 
-`go test ./...` is the entire pipeline: unit tests plus end-to-end scenarios that
-run a compiled fling against a real Pub/Sub emulator.
+`go test -race -timeout 20m ./...` is the entire pipeline: unit tests, a
+randomized tailer stress test, and end-to-end scenarios that run a compiled fling
+against a real Pub/Sub emulator. It takes about seven minutes - two outage tests
+each hold Pub/Sub down for over a minute - which is too close to `go test`'s
+default 10-minute timeout to leave the flag off. CI runs the same with 50 stress
+scenarios (`FLING_STRESS_SCENARIOS=50`) and a 30-minute timeout.
 
 **The emulator tests never skip.** Pub/Sub is the point of this tool, so a green
 run that quietly tested nothing is worse than a red one. Missing prerequisites
@@ -44,6 +49,14 @@ gcloud components install pubsub-emulator
 ### Writing tests here
 
 - `main_test.go` — white-box unit tests, `package main`, reaches internals.
+- `tailer_test.go` — the file follower in isolation: rotation, truncation,
+  partial lines, stop. Fast, no emulator; run with `-race`.
+- `tailer_stress_test.go` — randomized scenarios against a real tailer with a
+  stalling consumer; every line must arrive exactly once and in order per file.
+  6 scenarios by default, 50 in CI. A failure prints its seed: replay it with
+  `FLING_STRESS_SEED=<seed> FLING_STRESS_SCENARIOS=1`. Soak locally with
+  `FLING_STRESS_SCENARIOS=200`. If it fails, the bug is in the tailer unless the
+  scenario breaks one of the limits listed at the top of the file.
 - `integration_test.go` — end-to-end, drives the compiled binary and asserts on
   what landed on the subscription.
 

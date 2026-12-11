@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -12,10 +14,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
-	"cloud.google.com/go/pubsub"
+	"cloud.google.com/go/pubsub/v2"
+	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
 )
 
 // End-to-end coverage of the real publish path: a compiled fling binary tails
@@ -45,10 +49,6 @@ const (
 	// After every expected count is met, keep draining briefly so that a source
 	// publishing MORE than expected still trips the exact-count assertion.
 	settleDelay = 2 * time.Second
-
-	// Covers the gap between fling logging that it is tailing a file and the
-	// worker goroutine actually seeking to end. See the comment at its use.
-	tailSettleDelay = 2 * time.Second
 
 	// Matches the glob_interval in the generated config.
 	globInterval = 2
@@ -213,17 +213,48 @@ func (b *safeBuffer) String() string {
 
 // collector accumulates everything published to the subscription, keyed by the
 // injected "generator" field.
+//
+// Each Pub/Sub message is counted once, by its message ID. The subscription is
+// at-least-once: an ack still unflushed when the emulator is frozen, say, has
+// its deadline lapse and the message comes round again under the same ID. That
+// is the test's subscriber, not fling, and every test here asserts on what
+// fling published. A line fling publishes twice is two messages with two IDs,
+// so deduping by ID leaves every duplicate check meaning what it says.
 type collector struct {
 	mu       sync.Mutex
 	received map[string][]map[string]interface{}
 	total    int
+	ids      map[string]bool
+	// redelivered - messages received again under an ID already counted.
+	redelivered int
 }
 
-func (c *collector) add(gen string, data map[string]interface{}) {
+func newCollector() *collector {
+	return &collector{received: map[string][]map[string]interface{}{}, ids: map[string]bool{}}
+}
+
+func (c *collector) add(id, gen string, data map[string]interface{}) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.ids[id] {
+		c.redelivered++
+		return
+	}
+	c.ids[id] = true
 	c.received[gen] = append(c.received[gen], data)
 	c.total++
+}
+
+func (c *collector) redeliveries() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.redelivered
+}
+
+func (c *collector) totalCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.total
 }
 
 func (c *collector) forGenerator(gen string) []map[string]interface{} {
@@ -314,9 +345,27 @@ func freePort(t *testing.T) int {
 	return listener.Addr().(*net.TCPAddr).Port
 }
 
+// emulator - a running Pub/Sub emulator. It runs in its own process group so a
+// signal reaches every process it is made of: the gcloud fallback spawns the
+// JVM as a child.
+type emulator struct {
+	host string
+	pgid int
+}
+
+// signal sends sig to the whole emulator. SIGSTOP freezes it with its
+// connections open, so clients see an emulator that never answers - an outage -
+// and SIGCONT ends the outage with the topic and everything on it intact.
+func (e *emulator) signal(t *testing.T, sig syscall.Signal) {
+	t.Helper()
+	if err := syscall.Kill(-e.pgid, sig); err != nil {
+		t.Fatalf("could not send %v to the emulator: %v", sig, err)
+	}
+}
+
 // startEmulator boots the emulator and blocks until it answers, or fails the
 // test with the emulator's own output.
-func startEmulator(t *testing.T, launcher string, port int) string {
+func startEmulator(t *testing.T, launcher string, port int) *emulator {
 	t.Helper()
 
 	host := fmt.Sprintf("localhost:%d", port)
@@ -331,13 +380,16 @@ func startEmulator(t *testing.T, launcher string, port int) string {
 	out := &safeBuffer{}
 	cmd.Stdout = out
 	cmd.Stderr = out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("could not start the Pub/Sub emulator: %v", err)
 	}
 
 	t.Cleanup(func() {
 		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
+			// The whole group, stopped or not: killing only the launcher
+			// would leave the gcloud fallback's JVM running.
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			_ = cmd.Wait()
 		}
 	})
@@ -359,7 +411,7 @@ func startEmulator(t *testing.T, launcher string, port int) string {
 			host, emulatorReadyTimeout, out.String())
 	}
 
-	return host
+	return &emulator{host: host, pgid: cmd.Process.Pid}
 }
 
 func writeFixtures(t *testing.T, dir string) {
@@ -406,7 +458,7 @@ SELECT SLEEP(3);
 		// second entry. Expect exactly 2 events.
 		"nginx_error.log": `2026/07/28 10:23:45 [error] 1234#0: *567 Passenger: app error, client: 10.0.0.1
 App 4242 stderr: ActiveRecord::StatementInvalid (Mysql2::Error: Lost connection)
-App 4242 stderr:   from /webapp/app/models/order.rb:88
+App 4242 stderr:   from /srv/app/models/order.rb:88
 2026/07/28 10:23:47 [warn] 1234#0: *568 upstream server temporarily disabled
 `,
 		// Scenario 8: a lone record is appended later with nothing following it,
@@ -570,38 +622,49 @@ func appendLines(t *testing.T, path string, lines ...string) {
 	}
 }
 
-func TestPubSubIntegration(t *testing.T) {
-	launcher := requirePrereqs(t)
+// startSubscriber boots an emulator, creates the topic and subscription, and
+// starts collecting before any fling process exists so nothing published during
+// startup is lost. stop ends the receive and fails the test if it broke.
+func startSubscriber(t *testing.T, launcher string) (host string, got *collector, stop func()) {
+	t.Helper()
 
-	dir := t.TempDir()
-	writeFixtures(t, dir)
-	configPath := writeConfig(t, dir)
-	bin := buildFling(t, dir)
+	emu, got, stop := startSubscriberWithEmulator(t, launcher)
+	return emu.host, got, stop
+}
 
-	host := startEmulator(t, launcher, freePort(t))
+// startSubscriberWithEmulator is startSubscriber for tests that need to signal
+// the emulator itself.
+func startSubscriberWithEmulator(t *testing.T, launcher string) (emu *emulator, got *collector, stop func()) {
+	t.Helper()
+
+	emu = startEmulator(t, launcher, freePort(t))
+	host := emu.host
 	t.Setenv("PUBSUB_EMULATOR_HOST", host)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel)
 
 	client, err := pubsub.NewClient(ctx, integrationProject)
 	if err != nil {
 		t.Fatalf("could not create pubsub client against emulator %s: %v", host, err)
 	}
-	defer client.Close()
+	t.Cleanup(func() { client.Close() })
 
-	topic, err := client.CreateTopic(ctx, integrationTopic)
-	if err != nil {
-		t.Fatalf("could not create topic %q: %v", integrationTopic, err)
+	topicName := fmt.Sprintf("projects/%s/topics/%s", integrationProject, integrationTopic)
+	if _, err := client.TopicAdminClient.CreateTopic(ctx, &pubsubpb.Topic{Name: topicName}); err != nil {
+		t.Fatalf("could not create topic %q: %v", topicName, err)
 	}
-	sub, err := client.CreateSubscription(ctx, integrationSub, pubsub.SubscriptionConfig{Topic: topic})
-	if err != nil {
-		t.Fatalf("could not create subscription %q: %v", integrationSub, err)
+	subName := fmt.Sprintf("projects/%s/subscriptions/%s", integrationProject, integrationSub)
+	if _, err := client.SubscriptionAdminClient.CreateSubscription(ctx, &pubsubpb.Subscription{
+		Name:  subName,
+		Topic: topicName,
+	}); err != nil {
+		t.Fatalf("could not create subscription %q: %v", subName, err)
 	}
-	sub.ReceiveSettings.MaxOutstandingMessages = 100
+	sub := client.Subscriber(subName)
+	sub.ReceiveSettings.MaxOutstandingMessages = 1000
 
-	// Subscribe before fling starts so nothing published during startup is lost.
-	got := &collector{received: make(map[string][]map[string]interface{})}
+	got = newCollector()
 	receiveDone := make(chan error, 1)
 	go func() {
 		receiveDone <- sub.Receive(ctx, func(_ context.Context, msg *pubsub.Message) {
@@ -613,24 +676,100 @@ func TestPubSubIntegration(t *testing.T) {
 				return
 			}
 			gen, _ := data["generator"].(string)
-			got.add(gen, data)
+			got.add(msg.ID, gen, data)
 		})
 	}()
 
-	flingOut := &safeBuffer{}
-	fling := exec.Command(bin, "-c", configPath, "-d")
-	fling.Env = append(os.Environ(), "PUBSUB_EMULATOR_HOST="+host)
-	fling.Stdout = flingOut
-	fling.Stderr = flingOut
-	if err := fling.Start(); err != nil {
+	stop = func() {
+		cancel()
+		if err := <-receiveDone; err != nil && ctx.Err() == nil {
+			t.Fatalf("subscription receive failed: %v", err)
+		}
+		if n := got.redeliveries(); n > 0 {
+			t.Logf("the subscription redelivered %d messages already received; each was counted once", n)
+		}
+	}
+	return emu, got, stop
+}
+
+// startFling runs the compiled binary against the emulator and returns its
+// combined output for readiness polling. It is killed when the test ends.
+func startFling(t *testing.T, bin, configPath, host string, extraArgs ...string) *safeBuffer {
+	t.Helper()
+
+	return startFlingProcess(t, bin, configPath, host, extraArgs...).out
+}
+
+// flingProcess is a running fling. Exactly one goroutine calls Wait, and
+// everyone else - the test and the cleanup alike - learns of the exit through
+// done. Calling Wait twice, or reading ProcessState while Wait runs, is a race.
+type flingProcess struct {
+	cmd  *exec.Cmd
+	out  *safeBuffer
+	done chan struct{}
+	// err is Wait's result. Read it only after done is closed.
+	err error
+}
+
+// processKillTimeout bounds how long cleanup waits for a SIGKILLed fling to be
+// reaped.
+const processKillTimeout = 10 * time.Second
+
+// startFlingProcess is startFling for tests that signal or wait on the process.
+// When the test ends, a fling still running is killed and reaped.
+func startFlingProcess(t *testing.T, bin, configPath, host string, extraArgs ...string) *flingProcess {
+	t.Helper()
+
+	p := &flingProcess{out: &safeBuffer{}, done: make(chan struct{})}
+	p.cmd = exec.Command(bin, append([]string{"-c", configPath, "-d"}, extraArgs...)...)
+	p.cmd.Env = append(os.Environ(), "PUBSUB_EMULATOR_HOST="+host)
+	p.cmd.Stdout = p.out
+	p.cmd.Stderr = p.out
+	if err := p.cmd.Start(); err != nil {
 		t.Fatalf("could not start fling: %v", err)
 	}
+	go func() {
+		p.err = p.cmd.Wait()
+		close(p.done)
+	}()
+
 	t.Cleanup(func() {
-		if fling.Process != nil {
-			_ = fling.Process.Kill()
-			_ = fling.Wait()
+		select {
+		case <-p.done:
+			return
+		default:
+		}
+		_ = p.cmd.Process.Kill()
+		select {
+		case <-p.done:
+		case <-time.After(processKillTimeout):
+			t.Errorf("fling (pid %d) had not exited %s after SIGKILL", p.cmd.Process.Pid, processKillTimeout)
 		}
 	})
+	return p
+}
+
+// waitExit waits up to timeout for fling to exit. It reports whether the exit
+// happened in time and, if so, Wait's result.
+func (p *flingProcess) waitExit(timeout time.Duration) (exited bool, err error) {
+	select {
+	case <-p.done:
+		return true, p.err
+	case <-time.After(timeout):
+		return false, nil
+	}
+}
+
+func TestPubSubIntegration(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	dir := t.TempDir()
+	writeFixtures(t, dir)
+	configPath := writeConfig(t, dir)
+	bin := buildFling(t, dir)
+
+	host, got, stopReceiving := startSubscriber(t, launcher)
+	flingOut := startFling(t, bin, configPath, host)
 
 	// Everything above ran before fling started, so each fixture's pre-existing
 	// content is what a read_from_beginning source must pick up and what a
@@ -644,26 +783,22 @@ func TestPubSubIntegration(t *testing.T) {
 	} {
 		path := filepath.Join(dir, name)
 		if !waitFor(tailReadyTimeout, func() bool {
-			return strings.Contains(flingOut.String(), path)
+			return followingFile(flingOut.String(), path)
 		}) {
-			t.Fatalf("fling never reported tailing %s within %s\nfling output:\n%s",
+			t.Fatalf("fling never reported following %s within %s\nfling output:\n%s",
 				path, tailReadyTimeout, flingOut.String())
 		}
 	}
 
 	// The publish path is up once fling's own init message lands.
-	if !waitFor(tailReadyTimeout, func() bool { return got.total > 0 }) {
+	if !waitFor(tailReadyTimeout, func() bool { return got.totalCount() > 0 }) {
 		t.Fatalf("fling's Pub/Sub init message never arrived within %s\nfling output:\n%s",
 			tailReadyTimeout, flingOut.String())
 	}
 
-	// "Adding tail for file" is logged when the worker goroutine is spawned, but
-	// a tail-mode source does not seek to end until inside that goroutine. The
-	// log line is therefore a lower bound, not proof the seek finished, and
-	// appending inside that window would put lines ahead of the seek point where
-	// they are skipped. This is the one wait that cannot be replaced by a signal
-	// the process actually emits.
-	time.Sleep(tailSettleDelay)
+	// Every file above logged "Following file", which the tailer emits only
+	// after it has opened the file and, in tail mode, seeked to its end. So
+	// nothing appended from here on can land ahead of a seek point.
 
 	appendLines(t, filepath.Join(dir, "static.log"), "static-appended-1", "static-appended-2")
 	appendLines(t, filepath.Join(dir, "static_beginning.log"), "beginning-appended-1", "beginning-appended-2")
@@ -676,7 +811,7 @@ func TestPubSubIntegration(t *testing.T) {
 		t.Fatalf("could not create glob file: %v", err)
 	}
 	if !waitFor(globDiscoverTimeout, func() bool {
-		return strings.Contains(flingOut.String(), globFile)
+		return followingFile(flingOut.String(), globFile)
 	}) {
 		t.Fatalf("glob watcher never discovered %s within %s (glob_interval=%ds)\nfling output:\n%s",
 			globFile, globDiscoverTimeout, globInterval, flingOut.String())
@@ -718,13 +853,9 @@ func TestPubSubIntegration(t *testing.T) {
 			messageWaitTimeout, strings.Join(missing, "\n"), flingOut.String())
 	}
 	time.Sleep(settleDelay)
+	stopReceiving()
 
-	cancel()
-	if err := <-receiveDone; err != nil && ctx.Err() == nil {
-		t.Fatalf("subscription receive failed: %v", err)
-	}
-
-	t.Logf("received %d messages across %d generators", got.total, len(got.counts()))
+	t.Logf("received %d messages across %d generators", got.totalCount(), len(got.counts()))
 
 	for _, exp := range expectations {
 		t.Run(exp.Generator, func(t *testing.T) {
@@ -863,4 +994,1367 @@ func verify(t *testing.T, exp expectation, msgs []map[string]interface{}) {
 			}
 		}
 	}
+}
+
+// --- Rotation ----------------------------------------------------------------
+
+const (
+	// Rotations to perform. Each one must be followed for the next head line
+	// to arrive, so one miss fails the test.
+	rotationCount = 2
+	// Lines per generation, sized past fling's per-output channel (1000
+	// events, see the make(chan FlingEvent, 1000) in main.go) so the tailer is
+	// still handing lines over when the file is renamed. How long it stays
+	// blocked depends on publish speed, which batching made fast, so this no
+	// longer guarantees the rename lands mid-handoff. tailer_test.go's
+	// TestTailerFollowsARenameWhileBlocked pins that case deterministically;
+	// this test is the end-to-end check that every line still ships exactly
+	// once across rotations.
+	rotationBurst = 1250
+	// Lines written to each rotated file after the rename, through a handle
+	// opened before it - a writer that has not reopened yet. Written twice: once
+	// when fling notices the rotation, and again after the new file's head line
+	// has arrived, when fling is already following the new file.
+	rotationLateLines = 10
+	// What fling logs when it notices a rotation (see drainRotated).
+	rotationDetectedLog = "File rotated, draining"
+)
+
+// TestRotationIntegration renames the tailed file out from under fling while it
+// is busy, the way size-based loggers rotate (log/app.log -> .0), and
+// asserts every line from every generation arrives exactly once - including
+// lines a lagging writer appends to the old file after the rename.
+//
+// Each generation starts with a single head line, and the next burst is only
+// written once that head has landed. The head is the proof that fling followed
+// the rename onto the new file; without that gate a second rename could land
+// before the first was followed, and the test would lose a whole generation to
+// its own pacing rather than to fling.
+func TestRotationIntegration(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "rotation"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+
+	// The file exists, empty, before fling starts. read_from_beginning means a
+	// line written before the tail opens is still read, so the first head line
+	// needs no settle delay to be safe.
+	logPath := filepath.Join(dir, "app.log")
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not create %s: %v", logPath, err)
+	}
+	configPath := writeSingleFileConfig(t, dir, logPath, generator)
+
+	flingOut := startFling(t, bin, configPath, host)
+	if !waitFor(tailReadyTimeout, func() bool {
+		return followingFile(flingOut.String(), logPath)
+	}) {
+		t.Fatalf("fling never reported following %s within %s\nfling output:\n%s",
+			logPath, tailReadyTimeout, flingOut.String())
+	}
+
+	var written []string
+	line := func(gen int, kind string, seq int) string {
+		text := fmt.Sprintf("%s gen=%d %s=%d", generator, gen, kind, seq)
+		written = append(written, text)
+		return text
+	}
+	arrived := func(text string) bool {
+		for _, msg := range got.forGenerator(generator) {
+			if msg["message"] == text {
+				return true
+			}
+		}
+		return false
+	}
+	waitArrived := func(text, what string) {
+		t.Helper()
+		if !waitFor(messageWaitTimeout, func() bool { return arrived(text) }) {
+			t.Fatalf("%s: %q never arrived within %s (received %d lines in total)\nfling output (tail):\n%s",
+				what, text, messageWaitTimeout, got.counts()[generator], lastLines(flingOut.String(), 40))
+		}
+	}
+
+	// The previous generation's lagging writer, still holding the rotated file.
+	var lateWriter *os.File
+	writeLate := func(gen int, kind string) {
+		t.Helper()
+		for seq := 0; seq < rotationLateLines; seq++ {
+			if _, err := lateWriter.WriteString(line(gen, kind, seq) + "\n"); err != nil {
+				t.Fatalf("late write to generation %d's rotated file failed: %v", gen, err)
+			}
+		}
+	}
+
+	for gen := 0; gen <= rotationCount; gen++ {
+		head := line(gen, "seq", 0)
+		appendLines(t, logPath, head)
+		if gen == 0 {
+			waitArrived(head, "first line")
+		} else {
+			waitArrived(head, fmt.Sprintf("fling stopped following %s after rotation %d of %d; head of the new file",
+				logPath, gen, rotationCount))
+
+			// fling is reading the new file now. The rotated one must still
+			// be read: a writer that has not reopened is still appending.
+			writeLate(gen-1, "after-follow")
+			lateWriter.Close()
+		}
+
+		burst := make([]string, 0, rotationBurst-1)
+		for seq := 1; seq < rotationBurst; seq++ {
+			burst = append(burst, line(gen, "seq", seq))
+		}
+		appendLines(t, logPath, burst...)
+
+		if gen == rotationCount {
+			break
+		}
+
+		// The lagging writer opens its handle before the rename and keeps it.
+		var err error
+		lateWriter, err = os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			t.Fatalf("could not open late writer on %s: %v", logPath, err)
+		}
+
+		// Rename once fling has started on the burst and is still working
+		// through it, then put a fresh file at the original path. Waiting for
+		// the first burst line matters: renaming before the tailer wakes tests
+		// the drain rather than the blocked-reader stall this pins down.
+		waitArrived(burst[0], fmt.Sprintf("generation %d", gen))
+		rotated := fmt.Sprintf("%s.%d", logPath, gen)
+		if err := os.Rename(logPath, rotated); err != nil {
+			t.Fatalf("could not rotate %s to %s: %v", logPath, rotated, err)
+		}
+		if err := os.WriteFile(logPath, nil, 0644); err != nil {
+			t.Fatalf("could not recreate %s after rotation: %v", logPath, err)
+		}
+
+		// Write the late lines only once fling has noticed the rotation, so
+		// they land inside its drain of the old file. Written any earlier,
+		// they would just be read on the way to EOF and prove nothing.
+		if !waitFor(messageWaitTimeout, func() bool {
+			return strings.Count(flingOut.String(), rotationDetectedLog) > gen
+		}) {
+			t.Fatalf("fling never logged %q for rotation %d within %s\nfling output (tail):\n%s",
+				rotationDetectedLog, gen+1, messageWaitTimeout, lastLines(flingOut.String(), 40))
+		}
+		writeLate(gen, "on-detect")
+	}
+
+	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= len(written) }) {
+		t.Fatalf("got %d of %d lines within %s after the final generation\nfling output (tail):\n%s",
+			got.counts()[generator], len(written), messageWaitTimeout, lastLines(flingOut.String(), 40))
+	}
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	seen := make(map[string]int, len(written))
+	for _, msg := range got.forGenerator(generator) {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	var missing, duplicated []string
+	for _, text := range written {
+		switch seen[text] {
+		case 0:
+			missing = append(missing, text)
+		case 1:
+		default:
+			duplicated = append(duplicated, fmt.Sprintf("%s (x%d)", text, seen[text]))
+		}
+	}
+	if len(missing) > 0 || len(duplicated) > 0 || len(seen) != len(written) {
+		t.Errorf("got %d distinct lines, want %d; %d missing, %d duplicated\n"+
+			"first missing: %v\nfirst duplicated: %v",
+			len(seen), len(written), len(missing), len(duplicated),
+			firstN(missing, 5), firstN(duplicated, 5))
+	}
+}
+
+// followingFile reports whether fling has logged "Following file" for path. The
+// tailer logs it once the file is open and, in tail mode, seeked to its end, so
+// after it a test can append without the lines landing ahead of the seek point.
+// "Adding tail for file" is no substitute: it is logged before the worker has
+// opened anything.
+func followingFile(output, path string) bool {
+	quotedPath, _ := json.Marshal(path)
+	for _, line := range strings.Split(output, "\n") {
+		if strings.Contains(line, `"msg":"Following file"`) &&
+			strings.Contains(line, `"path":`+string(quotedPath)) {
+			return true
+		}
+	}
+	return false
+}
+
+// lastLines keeps a failure readable: fling runs with -d, so its full output
+// is one "Published Message" line per event.
+func lastLines(text string, n int) string {
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func firstN(items []string, n int) []string {
+	if len(items) < n {
+		return items
+	}
+	return items[:n]
+}
+
+func writeSingleFileConfig(t *testing.T, dir, logPath, generator string) string {
+	t.Helper()
+
+	const tmpl = `{
+  "input": {
+    "files": [
+      {
+        "path": %q,
+        "is_json": false, "is_glob": false, "read_from_beginning": true,
+        "outputs": ["test-output"],
+        "injections": [{"field": "generator", "value": %q}]
+      }
+    ]
+  },
+  "output": {
+    "pubsub": [
+      {"name": "test-output", "project": %q, "topic": %q, "auth_file": ""}
+    ]
+  }
+}`
+
+	path := filepath.Join(dir, "config.json")
+	body := fmt.Sprintf(tmpl, logPath, generator, integrationProject, integrationTopic)
+	if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+		t.Fatalf("could not write config: %v", err)
+	}
+	return path
+}
+
+// --- Throughput --------------------------------------------------------------
+
+const (
+	// throughputLines is pre-written before fling starts, so the whole backlog
+	// is available at once and the only limit is how fast fling publishes.
+	throughputLines = 5000
+	// throughputTimeout is the bound the backlog must ship within. Publishing
+	// one message at a time and waiting on each managed about 80 a second
+	// against the emulator, over a minute for this backlog; batched publishing
+	// clears it in a few seconds. The gap is wide enough that this measures
+	// which of the two fling is doing, not how fast the machine is.
+	throughputTimeout = 20 * time.Second
+)
+
+// TestPublishThroughput guards against fling falling back to publishing one
+// message at a time. A busy app writes faster than that, and once fling's
+// backlog passes its output buffer the tailer blocks and lines arrive late -
+// or, before the in-tree tailer, not at all.
+func TestPublishThroughput(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "throughput"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+
+	logPath := filepath.Join(dir, "backlog.log")
+	backlog := make([]string, throughputLines)
+	for i := range backlog {
+		backlog[i] = fmt.Sprintf("%s seq=%d", generator, i)
+	}
+	if err := os.WriteFile(logPath, []byte(strings.Join(backlog, "\n")+"\n"), 0644); err != nil {
+		t.Fatalf("could not write %s: %v", logPath, err)
+	}
+	configPath := writeSingleFileConfig(t, dir, logPath, generator)
+
+	flingOut := startFling(t, bin, configPath, host)
+	if !waitFor(tailReadyTimeout, func() bool {
+		return followingFile(flingOut.String(), logPath)
+	}) {
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	start := time.Now()
+	if !waitFor(throughputTimeout, func() bool { return got.counts()[generator] >= throughputLines }) {
+		n := got.counts()[generator]
+		t.Fatalf("published %d of %d lines in %s (%.0f lines/s); fling is not batching\nfling output (tail):\n%s",
+			n, throughputLines, throughputTimeout, float64(n)/throughputTimeout.Seconds(),
+			lastLines(flingOut.String(), 20))
+	}
+	elapsed := time.Since(start)
+	t.Logf("published %d lines in %s (%.0f lines/s)",
+		throughputLines, elapsed.Round(time.Millisecond), float64(throughputLines)/elapsed.Seconds())
+
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	seen := make(map[string]int, throughputLines)
+	for _, msg := range got.forGenerator(generator) {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	var missing, duplicated int
+	for _, text := range backlog {
+		switch seen[text] {
+		case 0:
+			missing++
+		case 1:
+		default:
+			duplicated++
+		}
+	}
+	if missing > 0 || duplicated > 0 {
+		t.Errorf("%d missing and %d duplicated of %d lines", missing, duplicated, throughputLines)
+	}
+}
+
+// --- Shutdown ----------------------------------------------------------------
+
+const (
+	// shutdownBacklog is written just before SIGTERM, past the 1000-event output
+	// channel, so most of it is still in the file or queued when the signal
+	// lands. All of it was written before the signal, so all of it must ship.
+	shutdownBacklog = 1500
+	// shutdownExitTimeout bounds how long fling may take to exit after SIGTERM.
+	// Comfortably above the backlog's publish time and below fling's own
+	// default --shutdown-timeout, so an exit forced by that deadline still
+	// shows up here as a short count rather than a pass.
+	shutdownExitTimeout = 8 * time.Second
+	// The multiline record's idle timeout is far beyond the test, so only the
+	// shutdown flush can emit it.
+	shutdownMultilineTimeoutMS = 600000
+)
+
+// TestGracefulShutdown sends SIGTERM - what Kubernetes and process supervisors
+// send on every deploy and restart - with a backlog unshipped and a multi-line
+// record still assembling, and asserts fling ships all of it and exits cleanly.
+func TestGracefulShutdown(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+
+	plainPath := filepath.Join(dir, "plain.log")
+	multiPath := filepath.Join(dir, "multi.log")
+	for _, path := range []string{plainPath, multiPath} {
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatalf("could not create %s: %v", path, err)
+		}
+	}
+
+	configPath := filepath.Join(dir, "config.json")
+	config := fmt.Sprintf(`{
+  "input": {
+    "files": [
+      {
+        "path": %q, "read_from_beginning": true, "outputs": ["test-output"],
+        "injections": [{"field": "generator", "value": "shutdown-plain"}]
+      },
+      {
+        "path": %q, "read_from_beginning": true, "outputs": ["test-output"],
+        "multiline": {"start_pattern": "^START", "mode": "halt_before", "timeout_ms": %d},
+        "injections": [{"field": "generator", "value": "shutdown-multiline"}]
+      }
+    ]
+  },
+  "output": {
+    "pubsub": [{"name": "test-output", "project": %q, "topic": %q, "auth_file": ""}]
+  }
+}`, plainPath, multiPath, shutdownMultilineTimeoutMS, integrationProject, integrationTopic)
+	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
+		t.Fatalf("could not write config: %v", err)
+	}
+
+	fling := startFlingProcess(t, bin, configPath, host)
+	flingOut := fling.out
+	for _, path := range []string{plainPath, multiPath} {
+		if !waitFor(tailReadyTimeout, func() bool { return followingFile(flingOut.String(), path) }) {
+			t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+				path, tailReadyTimeout, lastLines(flingOut.String(), 40))
+		}
+	}
+
+	// Prove the publish path is up before loading it, so a failure below is
+	// about shutdown and not about startup.
+	appendLines(t, plainPath, "shutdown-plain ready")
+	if !waitFor(messageWaitTimeout, func() bool { return got.counts()["shutdown-plain"] > 0 }) {
+		t.Fatalf("first line never arrived within %s\nfling output (tail):\n%s",
+			messageWaitTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	backlog := make([]string, shutdownBacklog)
+	for i := range backlog {
+		backlog[i] = fmt.Sprintf("shutdown-plain seq=%d", i)
+	}
+	appendLines(t, plainPath, backlog...)
+	appendLines(t, multiPath, "START the record in progress", "  its continuation")
+
+	if err := fling.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("could not signal fling: %v", err)
+	}
+
+	exited, exitErr := fling.waitExit(shutdownExitTimeout)
+	if !exited {
+		t.Fatalf("fling had not exited %s after SIGTERM\nfling output (tail):\n%s",
+			shutdownExitTimeout, lastLines(flingOut.String(), 20))
+	}
+	if exitErr != nil {
+		t.Errorf("fling exited with %v after SIGTERM, want a clean exit\nfling output (tail):\n%s",
+			exitErr, lastLines(flingOut.String(), 20))
+	}
+
+	// fling has exited, so everything it published is already on the
+	// subscription; this only waits for delivery to the test's receiver.
+	wantPlain := append([]string{"shutdown-plain ready"}, backlog...)
+	waitFor(messageWaitTimeout, func() bool {
+		return got.counts()["shutdown-plain"] >= len(wantPlain) && got.counts()["shutdown-multiline"] >= 1
+	})
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	// A count alone would pass a missing line made up for by a duplicate, so
+	// every line written before SIGTERM must have arrived exactly once.
+	seen := make(map[string]int, len(wantPlain))
+	for _, msg := range got.forGenerator("shutdown-plain") {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	var missing, duplicated []string
+	for _, text := range wantPlain {
+		switch seen[text] {
+		case 0:
+			missing = append(missing, text)
+		case 1:
+		default:
+			duplicated = append(duplicated, text)
+		}
+		delete(seen, text)
+	}
+	var unexpected []string
+	for text := range seen {
+		unexpected = append(unexpected, text)
+	}
+	if len(missing) > 0 || len(duplicated) > 0 || len(unexpected) > 0 {
+		t.Errorf("of %d plain lines written before SIGTERM: %d missing (first: %q), %d duplicated (first: %q), "+
+			"%d unexpected (first: %q)\nfling output (tail):\n%s",
+			len(wantPlain), len(missing), firstN(missing, 5), len(duplicated), firstN(duplicated, 5),
+			len(unexpected), firstN(unexpected, 5), lastLines(flingOut.String(), 20))
+	}
+
+	records := got.forGenerator("shutdown-multiline")
+	if len(records) != 1 {
+		t.Fatalf("got %d multiline records, want the 1 assembling at SIGTERM", len(records))
+	}
+	if text, _ := records[0]["message"].(string); text != "START the record in progress\n  its continuation" {
+		t.Errorf("multiline record = %q, want both lines joined", text)
+	}
+	if !hasLogFlag(records[0], multilineTruncatedFlag) {
+		t.Errorf("record flushed by shutdown is missing log.flags %q; it was cut short, not completed",
+			multilineTruncatedFlag)
+	}
+}
+
+// Log messages the shutdown tests below match on.
+const (
+	publishFailuresLog       = "Publishes failed during shutdown"
+	outputsMissedDeadlineLog = "Outputs did not flush before the shutdown timeout"
+	inputsAbortedLog         = "Inputs did not finish in time; aborting them"
+	abortDroppedLog          = "Events dropped by the input abort"
+)
+
+const (
+	// abortBacklog is far past what an unreachable Pub/Sub lets fling hold - a
+	// thousand messages outstanding in the client plus a thousand in the output
+	// channel - so the file worker is certain to be blocked when SIGTERM lands.
+	abortBacklog = 5000
+	// abortShutdownTimeout is the --shutdown-timeout the abort test runs with,
+	// short so the test is quick.
+	abortShutdownTimeout = 3 * time.Second
+)
+
+// TestShutdownAbortsStuckInputs points fling at a Pub/Sub that never answers, so
+// every publish keeps retrying, flow control fills, and the file worker blocks
+// handing events to its full output channel. On SIGTERM it can never deliver its
+// file to EOF. It must be aborted at the input deadline - it is blocked on a
+// channel send, so this is the case that proves the abort reaches it there - and
+// fling must report what it dropped, still give the outputs their turn, and exit
+// non-zero within the shutdown timeout.
+//
+// No emulator: an address nothing listens on is the outage.
+func TestShutdownAbortsStuckInputs(t *testing.T) {
+	const generator = "shutdown-abort"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	deadHost := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+
+	logPath := filepath.Join(dir, "backlog.log")
+	backlog := make([]string, abortBacklog)
+	for i := range backlog {
+		backlog[i] = fmt.Sprintf("%s seq=%d", generator, i)
+	}
+	if err := os.WriteFile(logPath, []byte(strings.Join(backlog, "\n")+"\n"), 0644); err != nil {
+		t.Fatalf("could not write %s: %v", logPath, err)
+	}
+	configPath := writeSingleFileConfig(t, dir, logPath, generator)
+
+	fling := startFlingProcess(t, bin, configPath, deadHost, "--shutdown-timeout", abortShutdownTimeout.String())
+	if !waitFor(tailReadyTimeout, func() bool { return followingFile(fling.out.String(), logPath) }) {
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(fling.out.String(), 40))
+	}
+
+	if err := fling.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("could not signal fling: %v", err)
+	}
+	exited, exitErr := fling.waitExit(shutdownExitTimeout)
+	if !exited {
+		t.Fatalf("fling had not exited %s after SIGTERM with --shutdown-timeout %s\nfling output (tail):\n%s",
+			shutdownExitTimeout, abortShutdownTimeout, lastLines(fling.out.String(), 20))
+	}
+
+	output := fling.out.String()
+	t.Logf("fling shutdown (tail):\n%s", lastLines(output, 4))
+	var exitStatus *exec.ExitError
+	if !errors.As(exitErr, &exitStatus) || exitStatus.ExitCode() != 1 {
+		t.Errorf("fling exited with %v after aborting its inputs, want exit status 1\nfling output (tail):\n%s",
+			exitErr, lastLines(output, 20))
+	}
+	if !strings.Contains(output, inputsAbortedLog) {
+		t.Errorf("fling did not log %q\nfling output (tail):\n%s", inputsAbortedLog, lastLines(output, 20))
+	}
+	if !strings.Contains(output, abortDroppedLog) || strings.Contains(output, `"dropped_events":0`) {
+		t.Errorf("fling did not log %q with a non-zero dropped_events\nfling output (tail):\n%s",
+			abortDroppedLog, lastLines(output, 20))
+	}
+	// Pub/Sub never answers, so the outputs cannot flush either - but they must
+	// have been given the chance, which reaching their deadline shows.
+	if !strings.Contains(output, outputsMissedDeadlineLog) {
+		t.Errorf("fling did not move on to flushing its outputs after the abort\nfling output (tail):\n%s",
+			lastLines(output, 20))
+	}
+}
+
+// TestShutdownReportsFailedPublishes deletes the topic out from under fling and
+// then sends SIGTERM with a multi-line record still assembling. Only the
+// shutdown flush can emit that record, so its publish is certain to happen during
+// the drain, and NotFound is not retryable, so it fails at once. A supervisor
+// must be able to tell that shutdown lost events: fling has to exit non-zero and
+// say how many publishes failed.
+func TestShutdownReportsFailedPublishes(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "shutdown-failed"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+	defer stopReceiving()
+
+	logPath := filepath.Join(dir, "multi.log")
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not create %s: %v", logPath, err)
+	}
+	configPath := filepath.Join(dir, "config.json")
+	config := fmt.Sprintf(`{
+  "input": {
+    "files": [
+      {
+        "path": %q, "read_from_beginning": true, "outputs": ["test-output"],
+        "multiline": {"start_pattern": "^START", "mode": "halt_before", "timeout_ms": %d},
+        "injections": [{"field": "generator", "value": %q}]
+      }
+    ]
+  },
+  "output": {
+    "pubsub": [{"name": "test-output", "project": %q, "topic": %q, "auth_file": ""}]
+  }
+}`, logPath, shutdownMultilineTimeoutMS, generator, integrationProject, integrationTopic)
+	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
+		t.Fatalf("could not write config: %v", err)
+	}
+
+	fling := startFlingProcess(t, bin, configPath, host)
+	if !waitFor(tailReadyTimeout, func() bool { return followingFile(fling.out.String(), logPath) }) {
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(fling.out.String(), 40))
+	}
+
+	// The second start line completes the first record, so it ships now and
+	// proves the publish path works; the second record is left assembling.
+	appendLines(t, logPath, "START shipped before the topic went away", "START left assembling")
+	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] > 0 }) {
+		t.Fatalf("first record never arrived within %s\nfling output (tail):\n%s",
+			messageWaitTimeout, lastLines(fling.out.String(), 40))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), messageWaitTimeout)
+	defer cancel()
+	admin, err := pubsub.NewClient(ctx, integrationProject)
+	if err != nil {
+		t.Fatalf("could not create admin client: %v", err)
+	}
+	defer admin.Close()
+	topicName := fmt.Sprintf("projects/%s/topics/%s", integrationProject, integrationTopic)
+	if err := admin.TopicAdminClient.DeleteTopic(ctx, &pubsubpb.DeleteTopicRequest{Topic: topicName}); err != nil {
+		t.Fatalf("could not delete topic %q: %v", topicName, err)
+	}
+
+	if err := fling.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("could not signal fling: %v", err)
+	}
+	exited, exitErr := fling.waitExit(shutdownExitTimeout)
+	if !exited {
+		t.Fatalf("fling had not exited %s after SIGTERM; a non-retryable failure must not be retried\n"+
+			"fling output (tail):\n%s", shutdownExitTimeout, lastLines(fling.out.String(), 20))
+	}
+
+	output := fling.out.String()
+	var exitStatus *exec.ExitError
+	if !errors.As(exitErr, &exitStatus) || exitStatus.ExitCode() != 1 {
+		t.Errorf("fling exited with %v after a publish failed during shutdown, want exit status 1\n"+
+			"fling output (tail):\n%s", exitErr, lastLines(output, 20))
+	}
+	if !strings.Contains(output, publishFailuresLog) || !strings.Contains(output, `"failed_publishes":1`) {
+		t.Errorf("fling did not log %q with failed_publishes 1\nfling output (tail):\n%s",
+			publishFailuresLog, lastLines(output, 20))
+	}
+	if strings.Contains(output, outputsMissedDeadlineLog) {
+		t.Errorf("outputs missed the shutdown deadline: NotFound was retried instead of failing at once\n"+
+			"fling output (tail):\n%s", lastLines(output, 20))
+	}
+}
+
+// --- Glob over rotated names -------------------------------------------------
+
+// globCheckLog is what fling logs (at debug, which the suite runs at) each time
+// a glob watcher rescans its pattern.
+const globCheckLog = "Checking for new files in glob"
+
+// TestGlobDoesNotRetailARotatedFile covers a glob broad enough to match the
+// names a file is rotated to, such as app.log*. After app.log becomes
+// app.log.1, the tail that was following it keeps draining app.log.1; the glob
+// watcher must not start a second tail on it. With read_from_beginning that
+// would ship the whole file again, and either way a late write would ship
+// twice.
+func TestGlobDoesNotRetailARotatedFile(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "glob-rotated"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+
+	logPath := filepath.Join(dir, "app.log")
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not create %s: %v", logPath, err)
+	}
+
+	configPath := filepath.Join(dir, "config.json")
+	config := fmt.Sprintf(`{
+  "input": {
+    "files": [
+      {
+        "path": %q, "is_glob": true, "glob_interval": 1, "read_from_beginning": true,
+        "outputs": ["test-output"],
+        "injections": [{"field": "generator", "value": %q}]
+      }
+    ]
+  },
+  "output": {
+    "pubsub": [{"name": "test-output", "project": %q, "topic": %q, "auth_file": ""}]
+  }
+}`, logPath+"*", generator, integrationProject, integrationTopic)
+	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
+		t.Fatalf("could not write config: %v", err)
+	}
+
+	flingOut := startFling(t, bin, configPath, host)
+	if !waitFor(tailReadyTimeout, func() bool { return followingFile(flingOut.String(), logPath) }) {
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	var written []string
+	write := func(file *os.File, text string) {
+		t.Helper()
+		if _, err := file.WriteString(text + "\n"); err != nil {
+			t.Fatalf("write %q failed: %v", text, err)
+		}
+		written = append(written, text)
+	}
+	arrived := func(text string) bool {
+		for _, msg := range got.forGenerator(generator) {
+			if msg["message"] == text {
+				return true
+			}
+		}
+		return false
+	}
+
+	// The writer keeps its handle across the rotation, as an app that has not
+	// reopened its log yet would.
+	writer, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatalf("could not open %s: %v", logPath, err)
+	}
+	defer writer.Close()
+
+	for i := 0; i < 5; i++ {
+		write(writer, fmt.Sprintf("%s before-rotation=%d", generator, i))
+	}
+	if !waitFor(messageWaitTimeout, func() bool { return arrived(written[len(written)-1]) }) {
+		t.Fatalf("pre-rotation lines never arrived\nfling output (tail):\n%s", lastLines(flingOut.String(), 40))
+	}
+
+	rotated := logPath + ".1"
+	if err := os.Rename(logPath, rotated); err != nil {
+		t.Fatalf("could not rotate: %v", err)
+	}
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not recreate %s: %v", logPath, err)
+	}
+
+	// Two rescans after the rename: the watcher has certainly seen app.log.1.
+	checksBefore := strings.Count(flingOut.String(), globCheckLog)
+	if !waitFor(globDiscoverTimeout, func() bool {
+		return strings.Count(flingOut.String(), globCheckLog) >= checksBefore+2
+	}) {
+		t.Fatalf("glob watcher did not rescan twice within %s\nfling output (tail):\n%s",
+			globDiscoverTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	write(writer, fmt.Sprintf("%s late-to-rotated", generator))
+	fresh, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatalf("could not open new %s: %v", logPath, err)
+	}
+	write(fresh, fmt.Sprintf("%s after-rotation", generator))
+	fresh.Close()
+
+	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= len(written) }) {
+		t.Fatalf("got %d of %d lines within %s\nfling output (tail):\n%s",
+			got.counts()[generator], len(written), messageWaitTimeout, lastLines(flingOut.String(), 40))
+	}
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	seen := make(map[string]int, len(written))
+	for _, msg := range got.forGenerator(generator) {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	for _, text := range written {
+		if seen[text] != 1 {
+			t.Errorf("%q arrived %d times, want exactly once", text, seen[text])
+		}
+	}
+	if len(seen) != len(written) {
+		t.Errorf("got %d distinct lines, want %d", len(seen), len(written))
+	}
+}
+
+// globShiftDrainWindow is the drain window TestGlobFollowsLogrotateShifts gives
+// fling through its test-only FLING_TEST_TAIL_DRAIN_WINDOW, so a rotated file's
+// drain ends within the test rather than after five minutes.
+const globShiftDrainWindow = 5 * time.Second
+
+// TestGlobFollowsLogrotateShifts covers logrotate's numbered scheme under an
+// app.log* glob: on each rotation app.log.1 becomes app.log.2 and app.log
+// becomes app.log.1, so every file turns up under name after name. app.log.1
+// already exists at startup, so two workers are running when the first shift
+// moves app.log's file to the name the other worker follows. Then a second
+// shift, and a third once every rotated file's drain has ended, which moves
+// already-shipped files to names the watcher has not seen. Every line must
+// arrive exactly once: no worker may read a file a sibling holds or has
+// shipped.
+func TestGlobFollowsLogrotateShifts(t *testing.T) {
+	launcher := requirePrereqs(t)
+	t.Setenv("FLING_TEST_TAIL_DRAIN_WINDOW", globShiftDrainWindow.String())
+
+	const generator = "glob-shift"
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+	host, got, stopReceiving := startSubscriber(t, launcher)
+
+	logPath := filepath.Join(dir, "app.log")
+	numbered := func(n int) string { return fmt.Sprintf("%s.%d", logPath, n) }
+
+	// Fixtures before fling starts; read_from_beginning ships them.
+	var written []string
+	fixture := func(path string, label string) {
+		t.Helper()
+		var body strings.Builder
+		for i := 0; i < 3; i++ {
+			text := fmt.Sprintf("%s %s=%d", generator, label, i)
+			body.WriteString(text + "\n")
+			written = append(written, text)
+		}
+		if err := os.WriteFile(path, []byte(body.String()), 0644); err != nil {
+			t.Fatalf("could not write %s: %v", path, err)
+		}
+	}
+	fixture(numbered(1), "pre-rotated")
+	fixture(logPath, "pre-current")
+
+	configPath := filepath.Join(dir, "config.json")
+	config := fmt.Sprintf(`{
+  "input": {
+    "files": [
+      {
+        "path": %q, "is_glob": true, "glob_interval": 1, "read_from_beginning": true,
+        "outputs": ["test-output"],
+        "injections": [{"field": "generator", "value": %q}]
+      }
+    ]
+  },
+  "output": {
+    "pubsub": [{"name": "test-output", "project": %q, "topic": %q, "auth_file": ""}]
+  }
+}`, logPath+"*", generator, integrationProject, integrationTopic)
+	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
+		t.Fatalf("could not write config: %v", err)
+	}
+
+	flingOut := startFling(t, bin, configPath, host)
+	for _, path := range []string{logPath, numbered(1)} {
+		if !waitFor(tailReadyTimeout, func() bool { return followingFile(flingOut.String(), path) }) {
+			t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+				path, tailReadyTimeout, lastLines(flingOut.String(), 40))
+		}
+	}
+
+	waitAll := func(when string) {
+		t.Helper()
+		if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= len(written) }) {
+			t.Fatalf("%s: got %d of %d lines within %s\nfling output (tail):\n%s",
+				when, got.counts()[generator], len(written), messageWaitTimeout, lastLines(flingOut.String(), 40))
+		}
+	}
+	waitAll("before rotating")
+
+	write := func(path, text string) {
+		t.Helper()
+		file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			t.Fatalf("could not open %s: %v", path, err)
+		}
+		defer file.Close()
+		if _, err := file.WriteString(text + "\n"); err != nil {
+			t.Fatalf("write %q failed: %v", text, err)
+		}
+		written = append(written, text)
+	}
+
+	// shift does what logrotate does, then waits two glob rescans, so the
+	// watcher has certainly seen every new name.
+	rotations := 1 // app.log.1 exists
+	shift := func() {
+		t.Helper()
+		for n := rotations; n >= 1; n-- {
+			if err := os.Rename(numbered(n), numbered(n+1)); err != nil {
+				t.Fatalf("could not shift %s: %v", numbered(n), err)
+			}
+		}
+		if err := os.Rename(logPath, numbered(1)); err != nil {
+			t.Fatalf("could not rotate %s: %v", logPath, err)
+		}
+		if err := os.WriteFile(logPath, nil, 0644); err != nil {
+			t.Fatalf("could not recreate %s: %v", logPath, err)
+		}
+		rotations++
+
+		checksBefore := strings.Count(flingOut.String(), globCheckLog)
+		if !waitFor(globDiscoverTimeout, func() bool {
+			return strings.Count(flingOut.String(), globCheckLog) >= checksBefore+2
+		}) {
+			t.Fatalf("glob watcher did not rescan twice within %s\nfling output (tail):\n%s",
+				globDiscoverTimeout, lastLines(flingOut.String(), 40))
+		}
+	}
+
+	// A writer that has not reopened keeps appending to the old app.log, now
+	// app.log.1 - the very name the second worker follows.
+	lateWriter, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatalf("could not open %s: %v", logPath, err)
+	}
+	defer lateWriter.Close()
+
+	shift()
+	if _, err := lateWriter.WriteString(generator + " late-after-shift-1\n"); err != nil {
+		t.Fatalf("late write failed: %v", err)
+	}
+	written = append(written, generator+" late-after-shift-1")
+	write(logPath, generator+" after-shift-1")
+	waitAll("after the first shift")
+	lateWriter.Close()
+
+	shift()
+	write(logPath, generator+" after-shift-2")
+	waitAll("after the second shift")
+
+	// Every rotated file so far - the original app.log.1, the original
+	// app.log, and the app.log of the first shift - finishes draining and is
+	// retired; only then is the third shift guaranteed to move shipped files.
+	const finishedDraining = `"msg":"Finished draining rotated file"`
+	if !waitFor(globShiftDrainWindow+globDiscoverTimeout, func() bool {
+		return strings.Count(flingOut.String(), finishedDraining) >= 3
+	}) {
+		t.Fatalf("rotated files did not finish draining within %s\nfling output (tail):\n%s",
+			globShiftDrainWindow+globDiscoverTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	shift()
+	write(logPath, generator+" after-shift-3")
+	waitAll("after the third shift")
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	seen := make(map[string]int, len(written))
+	for _, msg := range got.forGenerator(generator) {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	for _, text := range written {
+		if seen[text] != 1 {
+			t.Errorf("%q arrived %d times, want exactly once", text, seen[text])
+		}
+	}
+	if len(seen) != len(written) {
+		t.Errorf("got %d distinct lines, want %d", len(seen), len(written))
+	}
+}
+
+// --- Pub/Sub outage ----------------------------------------------------------
+
+const (
+	// publishTimeoutDefault is how long the Pub/Sub client allows a publish,
+	// retries included, unless told otherwise: PublishSettings.Timeout bounds
+	// each bundle and the generated client puts gax.WithTimeout(60s) on the
+	// RPC. Once an outage outlasted it, the old publisher failed every message
+	// in flight, logged each, and flow control let the next thousand in to fail
+	// the same way.
+	publishTimeoutDefault = 60 * time.Second
+	// outageHold is how long each outage scenario keeps a publish outstanding,
+	// measured from a signal that one is: comfortably past
+	// publishTimeoutDefault.
+	outageHold = publishTimeoutDefault + 15*time.Second
+	// connLossHold is the same for the connection-loss scenario, with a smaller
+	// margin: that outage ends only at a dial fling makes after it, and gRPC's
+	// reconnect backoff - about 70s and 115s in for the dials either side of
+	// it - turns every second of margin into up to a minute more test.
+	connLossHold = publishTimeoutDefault + 5*time.Second
+	// outageLines is written during the outage: past the 1000 messages flow
+	// control holds plus the 1000-event output channel, so the tailer is blocked
+	// and the rest waits in the file.
+	outageLines = 3000
+	// outageSignalTimeout bounds the wait for fling to show it is trying to
+	// publish once the backlog is written.
+	outageSignalTimeout = 30 * time.Second
+	// outageRecoveryTimeout bounds the wait for the backlog to arrive once the
+	// outage ends. After connection failures gRPC backs off reconnecting by up
+	// to 120s (plus jitter) between attempts, so this is longer than
+	// messageWaitTimeout.
+	outageRecoveryTimeout = 3 * time.Minute
+)
+
+// outageProxy - a TCP proxy between fling and the emulator, counting what
+// passes so a test can see fling's traffic rather than infer it from time.
+// While down it closes every connection it accepts at once, and on going down
+// it cuts every connection it was forwarding: the client sees each attempt fail
+// and must retry on a new connection, which is what losing Pub/Sub looks like
+// from the client, unlike a frozen server whose connections stay open.
+type outageProxy struct {
+	host     string
+	upstream string
+	listener net.Listener
+
+	mu    sync.Mutex
+	down  bool
+	conns map[net.Conn]struct{}
+	// forwarded counts connections passed through to the emulator.
+	forwarded int
+	// refused records when each connection accepted while down was closed.
+	refused []time.Time
+	// upstreamBytes counts bytes fling sent towards the emulator.
+	upstreamBytes int64
+}
+
+// startOutageProxy listens on a free local port and forwards to upstream until
+// the test ends.
+func startOutageProxy(t *testing.T, upstream string) *outageProxy {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("could not listen for the outage proxy: %v", err)
+	}
+	p := &outageProxy{
+		host:     listener.Addr().String(),
+		upstream: upstream,
+		listener: listener,
+		conns:    make(map[net.Conn]struct{}),
+	}
+
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			p.handle(conn)
+		}
+	}()
+
+	t.Cleanup(func() {
+		listener.Close()
+		<-acceptDone
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for conn := range p.conns {
+			conn.Close()
+		}
+	})
+
+	return p
+}
+
+func (p *outageProxy) handle(client net.Conn) {
+	p.mu.Lock()
+	if p.down {
+		p.refused = append(p.refused, time.Now())
+		p.mu.Unlock()
+		client.Close()
+
+		return
+	}
+	p.forwarded++
+	p.mu.Unlock()
+
+	server, err := net.Dial("tcp", p.upstream)
+	if err != nil {
+		client.Close()
+
+		return
+	}
+
+	p.mu.Lock()
+	if p.down {
+		// Went down while dialling: this connection must not get through.
+		p.mu.Unlock()
+		client.Close()
+		server.Close()
+
+		return
+	}
+	p.conns[client] = struct{}{}
+	p.conns[server] = struct{}{}
+	p.mu.Unlock()
+
+	var once sync.Once
+	closeBoth := func() {
+		once.Do(func() {
+			client.Close()
+			server.Close()
+			p.mu.Lock()
+			delete(p.conns, client)
+			delete(p.conns, server)
+			p.mu.Unlock()
+		})
+	}
+	go func() {
+		defer closeBoth()
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := client.Read(buf)
+			if n > 0 {
+				p.mu.Lock()
+				p.upstreamBytes += int64(n)
+				p.mu.Unlock()
+				if _, werr := server.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer closeBoth()
+		_, _ = io.Copy(client, server)
+	}()
+}
+
+// setDown starts or ends the outage. Starting it cuts every connection being
+// forwarded.
+func (p *outageProxy) setDown(down bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.down = down
+	if down {
+		for conn := range p.conns {
+			conn.Close()
+		}
+	}
+}
+
+func (p *outageProxy) forwardedCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.forwarded
+}
+
+// refusedTimes - when each connection accepted during the outage was closed
+func (p *outageProxy) refusedTimes() []time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]time.Time(nil), p.refused...)
+}
+
+func (p *outageProxy) upstreamByteCount() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.upstreamBytes
+}
+
+// publishedCount - publishes fling has seen acknowledged. It runs with -d, which
+// logs each one as it settles.
+func publishedCount(output string) int {
+	return strings.Count(output, `"msg":"Published Message"`)
+}
+
+// outageBacklog - the lines written during an outage
+func outageBacklog(generator string) []string {
+	backlog := make([]string, outageLines)
+	for i := range backlog {
+		backlog[i] = fmt.Sprintf("%s seq=%d", generator, i)
+	}
+	return backlog
+}
+
+// assertDeliveredOnce fails for every line of want that did not arrive exactly
+// once.
+func assertDeliveredOnce(t *testing.T, got *collector, generator string, want []string) {
+	t.Helper()
+
+	seen := make(map[string]int, len(want))
+	for _, msg := range got.forGenerator(generator) {
+		text, _ := msg["message"].(string)
+		seen[text]++
+	}
+	var missing, duplicated int
+	for _, text := range want {
+		switch seen[text] {
+		case 0:
+			missing++
+		case 1:
+		default:
+			duplicated++
+		}
+	}
+	if missing > 0 || duplicated > 0 {
+		t.Errorf("%d missing and %d duplicated of %d lines across the outage", missing, duplicated, len(want))
+	}
+}
+
+// startOutageScenario starts fling on an empty file, publishing to host, and
+// waits until a first line has been published and acknowledged, so the outage
+// that follows begins with nothing in flight.
+func startOutageScenario(t *testing.T, generator, host string, got *collector) (logPath string, flingOut *safeBuffer) {
+	t.Helper()
+
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+
+	logPath = filepath.Join(dir, "app.log")
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not create %s: %v", logPath, err)
+	}
+	configPath := writeSingleFileConfig(t, dir, logPath, generator)
+
+	flingOut = startFling(t, bin, configPath, host)
+	if !waitFor(tailReadyTimeout, func() bool { return followingFile(flingOut.String(), logPath) }) {
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	// Publishing works before the outage, and fling has had both its startup
+	// message and this line acknowledged: nothing is in flight.
+	appendLines(t, logPath, generator+" before")
+	if !waitFor(messageWaitTimeout, func() bool {
+		return got.counts()[generator] == 1 && publishedCount(flingOut.String()) >= 2
+	}) {
+		t.Fatalf("first line not delivered and acknowledged within %s: %d arrived, %d acknowledged to fling\n"+
+			"fling output (tail):\n%s",
+			messageWaitTimeout, got.counts()[generator], publishedCount(flingOut.String()),
+			lastLines(flingOut.String(), 40))
+	}
+
+	return logPath, flingOut
+}
+
+// awaitBacklog waits for the line before the outage plus the backlog to arrive,
+// then checks each arrived exactly once and that fling never gave up on one.
+func awaitBacklog(t *testing.T, got *collector, stopReceiving func(), flingOut *safeBuffer, generator string, backlog []string) {
+	t.Helper()
+
+	want := append([]string{generator + " before"}, backlog...)
+	if !waitFor(outageRecoveryTimeout, func() bool { return got.counts()[generator] >= len(want) }) {
+		t.Fatalf("got %d of %d lines within %s of the outage ending; fling dropped what it could not publish\n"+
+			"fling output (tail):\n%s",
+			got.counts()[generator], len(want), outageRecoveryTimeout, lastLines(flingOut.String(), 20))
+	}
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	assertDeliveredOnce(t, got, generator, want)
+	if strings.Contains(flingOut.String(), "Failed to publish message") {
+		t.Errorf("fling logged a failed publish during the outage; it should have kept retrying\nfling output (tail):\n%s",
+			lastLines(flingOut.String(), 20))
+	}
+}
+
+// TestPubSubOutageLosesNothing freezes the emulator with SIGSTOP while fling has
+// a backlog. The connection stays open and the kernel keeps accepting what fling
+// writes, so a Publish sent during the freeze simply hangs: no error, no retry,
+// no reconnect - TestPubSubConnectionLossLosesNothing covers those. What this
+// covers is a single RPC outstanding past the client's default 60s publish
+// timeout, which used to fail it and every message it carried.
+//
+// fling reaches the emulator through outageProxy, here only forwarding, so the
+// bytes fling sends after the freeze show that a Publish really was written to
+// the frozen server; the freeze is then held for outageHold from that moment.
+// Every line must arrive exactly once: the freeze loses no request and no
+// response, it only delays them.
+func TestPubSubOutageLosesNothing(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "outage"
+	emu, got, stopReceiving := startSubscriberWithEmulator(t, launcher)
+	// If the test fails mid-outage, let the emulator answer so cleanup is quick.
+	t.Cleanup(func() { _ = syscall.Kill(-emu.pgid, syscall.SIGCONT) })
+	proxy := startOutageProxy(t, emu.host)
+
+	logPath, flingOut := startOutageScenario(t, generator, proxy.host, got)
+
+	emu.signal(t, syscall.SIGSTOP)
+	bytesAtFreeze := proxy.upstreamByteCount()
+
+	backlog := outageBacklog(generator)
+	appendLines(t, logPath, backlog...)
+
+	// A Publish carrying backlog lines is kilobytes; nothing else fling sends
+	// on an idle connection comes close.
+	const publishBytes = 1024
+	if !waitFor(outageSignalTimeout, func() bool {
+		return proxy.upstreamByteCount()-bytesAtFreeze >= publishBytes
+	}) {
+		t.Fatalf("fling sent %d bytes towards the frozen emulator within %s of the backlog, want a Publish (>= %d)\n"+
+			"fling output (tail):\n%s",
+			proxy.upstreamByteCount()-bytesAtFreeze, outageSignalTimeout, publishBytes,
+			lastLines(flingOut.String(), 20))
+	}
+
+	// A Publish is outstanding against a server that cannot answer. Holding
+	// that for outageHold is the scenario itself, so this one wait is a fixed
+	// duration; it watches for the failure it exists to catch meanwhile.
+	if waitFor(outageHold, func() bool { return strings.Contains(flingOut.String(), "Failed to publish message") }) {
+		t.Fatalf("fling gave up on a publish while the emulator was frozen\nfling output (tail):\n%s",
+			lastLines(flingOut.String(), 20))
+	}
+	emu.signal(t, syscall.SIGCONT)
+
+	awaitBacklog(t, got, stopReceiving, flingOut, generator, backlog)
+}
+
+// TestPubSubConnectionLossLosesNothing takes Pub/Sub away outright: outageProxy
+// cuts fling's connection and closes every new one, so each Publish fails
+// Unavailable and fling has to retry, reconnecting, until the proxy forwards
+// again - which it does only after fling has been retrying past the client's
+// default 60s publish timeout. The proxy's own count of refused connections is
+// the evidence fling was still trying throughout.
+//
+// Every line must arrive, and exactly once. Pub/Sub is at-least-once, but this
+// scenario gives a duplicate no legitimate way in: the outage starts only once
+// every publish fling had made was acknowledged to it, so no request is in
+// flight when connections are cut; during the outage no connection reaches the
+// emulator, so no request is processed whose response is then lost; and after
+// it, attempts carry no deadline, so none is abandoned and retried after the
+// emulator took it. A duplicate here is fling republishing something that had
+// already succeeded.
+func TestPubSubConnectionLossLosesNothing(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "connloss"
+	emu, got, stopReceiving := startSubscriberWithEmulator(t, launcher)
+	proxy := startOutageProxy(t, emu.host)
+
+	logPath, flingOut := startOutageScenario(t, generator, proxy.host, got)
+	if proxy.forwardedCount() == 0 {
+		t.Fatal("a line arrived but no connection went through the proxy; fling is not publishing through it")
+	}
+
+	proxy.setDown(true)
+	backlog := outageBacklog(generator)
+	appendLines(t, logPath, backlog...)
+
+	// fling notices: the backlog's publishes find no connection and it dials
+	// again.
+	if !waitFor(outageSignalTimeout, func() bool { return len(proxy.refusedTimes()) > 0 }) {
+		t.Fatalf("fling made no connection attempt within %s of the backlog being written during the outage\n"+
+			"fling output (tail):\n%s",
+			outageSignalTimeout, lastLines(flingOut.String(), 20))
+	}
+	// The outage clock. What it measures is the time since fling's first
+	// refused dial after the backlog was written - not the age of any one
+	// Publish RPC, which the test cannot see from outside. The two are tied,
+	// though, in the direction that matters: that dial happens only because a
+	// publish of the backlog found the connection gone, so the oldest batch
+	// fling is publishing began no later than it. Holding the outage
+	// connLossHold past firstAttempt therefore holds that batch's publish at
+	// least that long, past the client's default 60s timeout. The red check
+	// bears this out: with newPublisher's PublishSettings.Timeout = 0 removed,
+	// this test fails with "Failed to publish message" at about 60s on this
+	// clock. That is what makes it a regression test for the fix, even though
+	// the clock is not the RPC's own.
+	firstAttempt := proxy.refusedTimes()[0]
+
+	// Hold the outage until fling is seen still dialling connLossHold after its
+	// first failed attempt - past the point the default timeout gave up. gRPC
+	// backs off up to 120s between attempts, so allow two of those beyond it.
+	// Watch for the failure the scenario exists to catch meanwhile.
+	holdBound := connLossHold + 2*120*time.Second
+	stillTrying := func() bool {
+		times := proxy.refusedTimes()
+		return times[len(times)-1].Sub(firstAttempt) >= connLossHold
+	}
+	failed := func() bool { return strings.Contains(flingOut.String(), "Failed to publish message") }
+	if !waitFor(holdBound, func() bool { return failed() || stillTrying() }) {
+		t.Fatalf("fling made no connection attempt %s or more after its first one (%d attempts in %s); it stopped retrying\n"+
+			"fling output (tail):\n%s",
+			connLossHold, len(proxy.refusedTimes()), holdBound, lastLines(flingOut.String(), 20))
+	}
+	if failed() {
+		t.Fatalf("fling gave up on a publish %s into the outage\nfling output (tail):\n%s",
+			time.Since(firstAttempt).Round(time.Second), lastLines(flingOut.String(), 20))
+	}
+	if n := got.counts()[generator]; n != 1 {
+		t.Fatalf("%d lines arrived during the outage, want only the 1 from before it; the proxy let traffic through", n)
+	}
+	t.Logf("fling dialled %d times over %s of outage", len(proxy.refusedTimes()),
+		time.Since(firstAttempt).Round(time.Second))
+
+	proxy.setDown(false)
+
+	awaitBacklog(t, got, stopReceiving, flingOut, generator, backlog)
 }

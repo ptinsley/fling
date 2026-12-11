@@ -2,11 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/pubsub/v2"
+	gax "github.com/googleapis/gax-go/v2"
 	log "github.com/sirupsen/logrus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Timestamps handed to the aggregator. Fixed so assertions on the emitted
@@ -324,8 +333,8 @@ func TestAggregatorNginxErrorLogWithRubyBacktrace(t *testing.T) {
 	lines := []string{
 		`2026/07/28 10:23:45 [error] 1234#0: *567 Passenger: app error, client: 10.0.0.1`,
 		`App 4242 stderr: ActiveRecord::StatementInvalid (Mysql2::Error: Lost connection)`,
-		`App 4242 stderr:   from /webapp/app/models/order.rb:88:in 'total'`,
-		`App 4242 stderr:   from /webapp/app/controllers/orders_controller.rb:12:in 'show'`,
+		`App 4242 stderr:   from /srv/app/models/order.rb:88:in 'total'`,
+		`App 4242 stderr:   from /srv/app/controllers/orders_controller.rb:12:in 'show'`,
 		`[ E 2026-07-28 10:23:46.9999 1234/T5 age/Cor/Con.h:200 ]: Could not spawn process`,
 		`  Error ID: abcdef01`,
 		`2026/07/28 10:23:47 [warn] 1234#0: *568 upstream server temporarily disabled`,
@@ -1001,6 +1010,54 @@ func TestValidateConfig(t *testing.T) {
 	})
 }
 
+// Each declared output starts a worker, but the channel map is keyed by name and
+// keeps only one per name. The other worker's channel is never closed, so it
+// never finishes and shutdown waits on it until the deadline.
+func TestValidateConfigRejectsDuplicateOutputNames(t *testing.T) {
+	cases := map[string]FlingOutput{
+		"two pubsub outputs": {
+			PubSubs: []FlingOutPubSub{{Name: "shared"}, {Name: "shared"}},
+		},
+		"two logger outputs": {
+			Loggers: []FlingOutLogger{{Name: "shared"}, {Name: "shared"}},
+		},
+		"pubsub and logger": {
+			PubSubs: []FlingOutPubSub{{Name: "shared"}},
+			Loggers: []FlingOutLogger{{Name: "shared"}},
+		},
+		"logger and elasticsearch": {
+			Loggers:  []FlingOutLogger{{Name: "shared"}},
+			Elastics: []FlingOutElastic{{Name: "shared"}},
+		},
+		"pubsub and bigquery": {
+			PubSubs:    []FlingOutPubSub{{Name: "shared"}},
+			BigQueries: []FlingOutBigQuery{{Name: "shared"}},
+		},
+	}
+
+	for name, output := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := validateConfig(FlingConfig{Output: output})
+			if err == nil {
+				t.Fatal("validateConfig accepted two outputs with the same name")
+			}
+			if !strings.Contains(err.Error(), `"shared"`) {
+				t.Errorf("error %q does not name the duplicated output", err)
+			}
+		})
+	}
+
+	t.Run("distinct names across types are fine", func(t *testing.T) {
+		config := FlingConfig{Output: FlingOutput{
+			PubSubs: []FlingOutPubSub{{Name: "a"}, {Name: "b"}},
+			Loggers: []FlingOutLogger{{Name: "c"}},
+		}}
+		if err := validateConfig(config); err != nil {
+			t.Errorf("validateConfig returned %v, want nil", err)
+		}
+	})
+}
+
 // --- Line counts and flush semantics ---------------------------------------
 
 func TestAggregatorReportsLineCount(t *testing.T) {
@@ -1201,7 +1258,7 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 
 	t.Run("delivers to a known output", func(t *testing.T) {
 		channel := make(chan FlingEvent, 1)
-		dispatchEntry(event, []string{"good"}, map[string]interface{}{"good": channel})
+		dispatchEntry(event, []string{"good"}, &router{channels: map[string]interface{}{"good": channel}})
 
 		select {
 		case got := <-channel:
@@ -1216,7 +1273,7 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 	t.Run("drops an undefined output and says which one", func(t *testing.T) {
 		logs := captureLogs(t)
 
-		dispatchEntry(event, []string{"typo-output"}, map[string]interface{}{})
+		dispatchEntry(event, []string{"typo-output"}, &router{channels: map[string]interface{}{}})
 
 		if !strings.Contains(logs.String(), "typo-output") {
 			t.Errorf("error did not name the offending output, got: %s", logs.String())
@@ -1232,7 +1289,7 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 		channel := make(chan FlingEvent, 1)
 		// The bad name comes first: a guard that returned instead of continuing
 		// would silently cost this file its working output too.
-		dispatchEntry(event, []string{"typo-output", "good"}, map[string]interface{}{"good": channel})
+		dispatchEntry(event, []string{"typo-output", "good"}, &router{channels: map[string]interface{}{"good": channel}})
 
 		select {
 		case <-channel:
@@ -1246,7 +1303,7 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 
 		// Same type assertion, different failure: the key exists but holds
 		// something that cannot be published to.
-		dispatchEntry(event, []string{"wrong-type"}, map[string]interface{}{"wrong-type": "not a channel"})
+		dispatchEntry(event, []string{"wrong-type"}, &router{channels: map[string]interface{}{"wrong-type": "not a channel"}})
 
 		if !strings.Contains(logs.String(), "wrong-type") {
 			t.Errorf("error did not name the offending output, got: %s", logs.String())
@@ -1254,6 +1311,848 @@ func TestDispatchEntryUnknownOutput(t *testing.T) {
 	})
 
 	t.Run("an empty output list is a no-op", func(t *testing.T) {
-		dispatchEntry(event, nil, map[string]interface{}{})
+		dispatchEntry(event, nil, &router{channels: map[string]interface{}{}})
 	})
+}
+
+// After a rotation the tailer reads the old and new files side by side, so their
+// lines interleave. Each file must assemble into its own records; a shared
+// aggregator would splice one file's continuation lines into the other's record.
+func TestSourceAggregatorsKeepInterleavedFilesApart(t *testing.T) {
+	out := make(chan FlingEvent, 16)
+	outputs := &router{channels: map[string]interface{}{"test": out}}
+	file := FlingInFile{
+		Path:    "/var/log/app.log",
+		Outputs: []string{"test"},
+		Multiline: &FlingMultiline{
+			StartPattern: `^\d{4}-`,
+			Mode:         multilineModeHaltBefore,
+			TimeoutMS:    1000,
+		},
+	}
+	aggregators := newSourceAggregators(file)
+
+	const old, fresh = 0, 1
+	interleaved := []struct {
+		source int
+		text   string
+	}{
+		{old, "2026-07-28 old record"},
+		{fresh, "2026-07-28 new record"},
+		{old, "  old continuation"},
+		{fresh, "  new continuation"},
+	}
+	now := time.Now()
+	for _, line := range interleaved {
+		dispatchLine(&tailLine{Text: line.text, Time: now, Source: line.source},
+			aggregators.forSource(line.source), file, outputs)
+	}
+
+	// The old file finished draining; its record is complete as far as it goes.
+	aggregators.retire(old, file, outputs)
+	if _, ok := aggregators.bySource[old]; ok {
+		t.Error("retired source still has an aggregator")
+	}
+	aggregators.retireAll(file, outputs)
+	close(out)
+
+	var got []string
+	for event := range out {
+		got = append(got, event.JSON["message"].(string))
+	}
+	want := []string{
+		"2026-07-28 old record\n  old continuation",
+		"2026-07-28 new record\n  new continuation",
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("got records %q, want %q", got, want)
+	}
+}
+
+// Every method is a no-op on the nil returned for inputs without multiline, so
+// the worker needs no separate path for them.
+func TestSourceAggregatorsNilIsANoOp(t *testing.T) {
+	var aggregators *sourceAggregators
+	if aggregators.forSource(3) != nil {
+		t.Error("nil sourceAggregators returned an aggregator")
+	}
+	aggregators.idleFlush(time.Now(), FlingInFile{}, nil)
+	aggregators.retire(3, FlingInFile{}, nil)
+	aggregators.retireAll(FlingInFile{}, nil)
+}
+
+// --- Publish failures and shutdown -----------------------------------------
+
+// settledResult - a publish that has already succeeded or failed
+type settledResult struct {
+	id  string
+	err error
+}
+
+func (r settledResult) Get(context.Context) (string, error) { return r.id, r.err }
+
+func TestLogPublishResultsCountsFailures(t *testing.T) {
+	captureLogs(t)
+
+	results := make(chan publishResult, 4)
+	results <- settledResult{id: "1"}
+	results <- settledResult{err: status.Error(codes.NotFound, "topic not found")}
+	results <- settledResult{id: "2"}
+	results <- settledResult{err: status.Error(codes.PermissionDenied, "denied")}
+	close(results)
+
+	var failures atomic.Int64
+	logPublishResults(context.Background(), results, &failures)
+
+	if n := failures.Load(); n != 2 {
+		t.Errorf("counted %d failed publishes, want 2", n)
+	}
+}
+
+// startFakeOutput registers an output with life that drains its channel until
+// shutdown closes it, then records failed publishes as a Pub/Sub output's final
+// flush would.
+func startFakeOutput(life *lifecycle, failAtFlush int64) chan FlingEvent {
+	channel := make(chan FlingEvent, 1)
+	life.outputs.Add(1)
+	go func() {
+		defer life.outputs.Done()
+		for range channel {
+		}
+		life.publishFailures.Add(failAtFlush)
+	}()
+
+	return channel
+}
+
+func TestShutdownReportsPublishFailuresDuringTheDrain(t *testing.T) {
+	cases := []struct {
+		name          string
+		failedBefore  int64
+		failedAtFlush int64
+		want          bool
+	}{
+		{"nothing failed", 0, 0, true},
+		{"a publish failed during the drain", 0, 1, false},
+		{"only publishes before the signal failed", 3, 0, true},
+		{"failures both before and during", 3, 2, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+
+			life := newLifecycle(context.Background())
+			life.publishFailures.Add(tc.failedBefore)
+			channels := map[string]interface{}{"out": startFakeOutput(life, tc.failedAtFlush)}
+
+			if got := life.shutdown(channels, 5*time.Second); got != tc.want {
+				t.Errorf("shutdown reported %t, want %t\nlogs:\n%s", got, tc.want, logs)
+			}
+			if tc.failedAtFlush > 0 {
+				want := fmt.Sprintf(`"failed_publishes":%d`, tc.failedAtFlush)
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("shutdown did not log %s\nlogs:\n%s", want, logs)
+				}
+			}
+		})
+	}
+}
+
+// The shutdown phases with a real file worker. An input still blocked on a full
+// output channel when its share of the timeout runs out must be aborted - which
+// it can only observe from inside that blocked send - and the outputs must then
+// be closed and flushed, so what was queued before the abort still ships.
+func TestShutdownAbortsAnInputBlockedOnAFullOutput(t *testing.T) {
+	logs := captureLogs(t)
+
+	path := filepath.Join(t.TempDir(), "backlog.log")
+	var backlog strings.Builder
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&backlog, "line %d\n", i)
+	}
+	if err := os.WriteFile(path, []byte(backlog.String()), 0644); err != nil {
+		t.Fatalf("could not write %s: %v", path, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	life := newLifecycle(ctx)
+	out := make(chan FlingEvent, 1)
+	channels := map[string]interface{}{"out": out}
+	file := FlingInFile{Path: path, ReadFromBeginning: true, Outputs: []string{"out"}}
+	startFileWorker(file, life.router(channels), life, nil)
+
+	// A stalled output: it takes nothing until every input is gone, so the
+	// worker is certain to be blocked on the channel when the deadline passes.
+	// Started after the worker, so the Wait below cannot see a zero count.
+	var received int
+	outputDone := make(chan struct{})
+	life.outputs.Add(1)
+	go func() {
+		defer life.outputs.Done()
+		defer close(outputDone)
+		life.inputs.Wait()
+		for range out {
+			received++
+		}
+	}()
+
+	if !waitFor(5*time.Second, func() bool { return len(out) == cap(out) }) {
+		t.Fatalf("worker never filled the output channel; got %d of %d", len(out), cap(out))
+	}
+
+	cancel()
+	// shutdown bounds itself by this, so the output having drained when it
+	// returns is what proves the flush fit inside it.
+	if life.shutdown(channels, 400*time.Millisecond) {
+		t.Error("shutdown reported success after aborting an input")
+	}
+	select {
+	case <-outputDone:
+	default:
+		t.Fatalf("shutdown returned without the output draining a closed channel\nlogs:\n%s", logs)
+	}
+	if received != 1 {
+		t.Errorf("output flushed %d events, want the 1 queued before the abort", received)
+	}
+	dropped := life.dropped.Load()
+	if dropped < 1 {
+		t.Errorf("counted %d dropped events, want at least the send the worker was blocked in", dropped)
+	}
+	if want := fmt.Sprintf(`"dropped_events":%d`, dropped); !strings.Contains(logs.String(), want) {
+		t.Errorf("shutdown did not log %s\nlogs:\n%s", want, logs)
+	}
+}
+
+// The signal and the release of the inputs must be separate steps, with the
+// failure baseline sampled in between. The signal context is cancelled the
+// moment SIGTERM arrives; if the inputs finished on that, an input could flush
+// its last multiline record and have its publish fail - and be counted - before
+// main reached shutdown and sampled the baseline, and fling would exit 0 having
+// lost it.
+//
+// The worker here holds an unterminated multiline record, and the output fails
+// every event as it receives it, as a NotFound topic would. After the signal the
+// test gives the input a second to deliver - the old ordering flushed the record
+// within one poll - before calling shutdown. That second is the window the bug
+// lived in, not a wait for the system to catch up: expiring is the passing
+// outcome, and what is asserted is that nothing was delivered during it.
+func TestShutdownCountsFailuresFromRecordsFlushedAfterTheSignal(t *testing.T) {
+	logs := captureLogs(t)
+
+	path := filepath.Join(t.TempDir(), "multiline.log")
+	if err := os.WriteFile(path, []byte("START a record\n  continued\n"), 0644); err != nil {
+		t.Fatalf("could not write %s: %v", path, err)
+	}
+
+	signalCtx, signal := context.WithCancel(context.Background())
+	defer signal()
+	life := newLifecycle(signalCtx)
+
+	out := make(chan FlingEvent, 10)
+	life.outputs.Add(1)
+	go func() {
+		defer life.outputs.Done()
+		for range out {
+			life.publishFailures.Add(1)
+		}
+	}()
+
+	channels := map[string]interface{}{"out": out}
+	file := FlingInFile{
+		Path:              path,
+		ReadFromBeginning: true,
+		Outputs:           []string{"out"},
+		// A timeout far beyond the test, so only shutdown flushes the record.
+		Multiline: &FlingMultiline{
+			StartPattern:     "^START",
+			ConditionPattern: "^START",
+			Mode:             multilineModeHaltBefore,
+			TimeoutMS:        int(time.Hour / time.Millisecond),
+		},
+	}
+	startFileWorker(file, life.router(channels), life, nil)
+
+	signal()
+	if waitFor(time.Second, func() bool { return life.publishFailures.Load() > 0 }) {
+		t.Errorf("the input delivered its last record on the signal alone, before shutdown "+
+			"sampled the failure baseline; %d failure(s) counted", life.publishFailures.Load())
+	}
+
+	if life.shutdown(channels, 5*time.Second) {
+		t.Fatalf("shutdown reported success although the record flushed on shutdown failed to publish\nlogs:\n%s", logs)
+	}
+	if !strings.Contains(logs.String(), `"failed_publishes":1`) {
+		t.Errorf("shutdown did not log the one failed publish\nlogs:\n%s", logs)
+	}
+}
+
+// Once the abort fires, a worker must stop at the next turn of its loop rather
+// than keep taking lines only for the router to drop them. With the output full
+// the worker is blocked in its send while the tailer, which has read ahead, is
+// blocked offering it the next line; the abort releases the send (one drop), and
+// then both the abort and that next line are ready. A select alone takes the
+// line half the time, so a trial that drops more than the one event the worker
+// was blocked on is the bug; twenty trials all miss it about once in a million.
+func TestAbortedWorkerTakesNoMoreLines(t *testing.T) {
+	captureLogs(t)
+
+	var backlog strings.Builder
+	for i := 0; i < 50; i++ {
+		fmt.Fprintf(&backlog, "line %d\n", i)
+	}
+
+	for trial := 0; trial < 20; trial++ {
+		path := filepath.Join(t.TempDir(), fmt.Sprintf("backlog-%d.log", trial))
+		if err := os.WriteFile(path, []byte(backlog.String()), 0644); err != nil {
+			t.Fatalf("could not write %s: %v", path, err)
+		}
+
+		life := newLifecycle(context.Background())
+		out := make(chan FlingEvent, 1)
+		channels := map[string]interface{}{"out": out}
+		file := FlingInFile{Path: path, ReadFromBeginning: true, Outputs: []string{"out"}}
+		outputs := life.router(channels)
+		// The first send fills the output; the second is the one the worker
+		// blocks in. The abort must come once it has taken that line - before
+		// then, stopping without a drop is correct, and the trial would test
+		// nothing. From here on any abort is seen by that send: by its own
+		// check, or by the select it blocks in.
+		var sends atomic.Int32
+		inSecondSend := make(chan struct{})
+		outputs.sending = func() {
+			if sends.Add(1) == 2 {
+				close(inSecondSend)
+			}
+		}
+		startFileWorker(file, outputs, life, nil)
+
+		select {
+		case <-inSecondSend:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("trial %d: worker never reached its second send (%d sends, output holding %d)",
+				trial, sends.Load(), len(out))
+		}
+
+		close(life.abort)
+		exited := make(chan struct{})
+		go func() {
+			life.inputs.Wait()
+			close(exited)
+		}()
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("trial %d: aborted worker did not exit within 5s", trial)
+		}
+		if dropped := life.dropped.Load(); dropped != 1 {
+			t.Fatalf("trial %d: dropped %d events after the abort, want only the 1 send it was blocked in",
+				trial, dropped)
+		}
+	}
+}
+
+func TestOutputGrace(t *testing.T) {
+	for timeout, want := range map[time.Duration]time.Duration{
+		400 * time.Millisecond: 100 * time.Millisecond,
+		4 * time.Second:        time.Second,
+		10 * time.Second:       2 * time.Second,
+		time.Minute:            2 * time.Second,
+	} {
+		if got := outputGrace(timeout); got != want {
+			t.Errorf("outputGrace(%s) = %s, want %s", timeout, got, want)
+		}
+	}
+}
+
+// --- Pub/Sub publish settings ----------------------------------------------
+
+// An outage must push back on the tail rather than drop events. The client
+// bounds each bundle - every retry included - by PublishSettings.Timeout, and the
+// generated client separately puts gax.WithTimeout(60s) on any Publish whose
+// context has no deadline. Either bound fails every in-flight message once an
+// outage outlasts it, flow control frees, and the next thousand events are
+// handed over to fail the same way.
+func TestPublisherRetriesUntilPubSubAnswers(t *testing.T) {
+	// Nothing listens here. The client dials lazily, so building it needs no
+	// server, and the emulator setting means it needs no credentials either.
+	t.Setenv("PUBSUB_EMULATOR_HOST", "127.0.0.1:1")
+
+	client, err := newPubSubClient(context.Background(), "fling-test", "")
+	if err != nil {
+		t.Fatalf("newPubSubClient: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	publisher := newPublisher(client, "fling-test-topic")
+	t.Cleanup(publisher.Stop)
+
+	settings := publisher.PublishSettings
+	if settings.Timeout != 0 {
+		t.Errorf("PublishSettings.Timeout = %s, want 0: it bounds each bundle including its retries, "+
+			"so an outage longer than that drops every event in flight", settings.Timeout)
+	}
+
+	flow := settings.FlowControlSettings
+	if flow.LimitExceededBehavior != pubsub.FlowControlBlock {
+		t.Errorf("flow control LimitExceededBehavior = %v, want FlowControlBlock so a stalled Pub/Sub "+
+			"pushes back on the tail", flow.LimitExceededBehavior)
+	}
+	if flow.MaxOutstandingMessages != pubSubMaxOutstandingMessages {
+		t.Errorf("flow control MaxOutstandingMessages = %d, want %d",
+			flow.MaxOutstandingMessages, pubSubMaxOutstandingMessages)
+	}
+	if flow.MaxOutstandingBytes != pubSubMaxOutstandingBytes {
+		t.Errorf("flow control MaxOutstandingBytes = %d, want %d",
+			flow.MaxOutstandingBytes, pubSubMaxOutstandingBytes)
+	}
+
+	// Run the options the publisher's RPC is made with through gax itself, so
+	// the assertion is on the deadline a real Publish would get rather than on
+	// how the options happen to be spelled.
+	callOptions := client.TopicAdminClient.CallOptions.Publish
+	invokeErr := gax.Invoke(context.Background(), func(ctx context.Context, _ gax.CallSettings) error {
+		if deadline, ok := ctx.Deadline(); ok {
+			return fmt.Errorf("the Publish RPC runs under a deadline %s away", time.Until(deadline).Round(time.Second))
+		}
+
+		return nil
+	}, callOptions...)
+	if invokeErr != nil {
+		t.Errorf("%v, want none: retries of a retryable error would stop when it expires", invokeErr)
+	}
+
+	var resolved gax.CallSettings
+	for _, option := range callOptions {
+		option.Resolve(&resolved)
+	}
+	if resolved.Retry == nil {
+		t.Fatal("Publish has no retryer, so a transient error would drop the event")
+	}
+	for code, wantRetry := range map[codes.Code]bool{
+		codes.Unavailable:       true,
+		codes.DeadlineExceeded:  true,
+		codes.ResourceExhausted: true,
+		codes.PermissionDenied:  false,
+		codes.NotFound:          false,
+		codes.InvalidArgument:   false,
+	} {
+		if _, retried := resolved.Retry().Retry(status.Error(code, "test")); retried != wantRetry {
+			t.Errorf("Publish retries %v = %t, want %t", code, retried, wantRetry)
+		}
+	}
+}
+
+// --- Line cap ------------------------------------------------------------------
+
+// truncationOutputs is a router with one buffered output named "test".
+func truncationOutputs() (*router, chan FlingEvent) {
+	channel := make(chan FlingEvent, 16)
+	return &router{channels: map[string]interface{}{"test": channel}}, channel
+}
+
+// eventHasFlag is hasLogFlag for events still in process, whose log.flags is a
+// []string rather than the []interface{} JSON decoding produces.
+func eventHasFlag(event map[string]interface{}, flag string) bool {
+	if flags, ok := event["log.flags"].([]string); ok {
+		for _, f := range flags {
+			if f == flag {
+				return true
+			}
+		}
+		return false
+	}
+	return hasLogFlag(event, flag)
+}
+
+func drainEvents(channel chan FlingEvent) []map[string]interface{} {
+	close(channel)
+	var events []map[string]interface{}
+	for event := range channel {
+		events = append(events, event.JSON)
+	}
+	return events
+}
+
+// A line the tailer cut at its cap cannot be parsed as JSON - its end is
+// missing - so a JSON source must not try. It publishes a minimal event instead:
+// the raw text as message, flagged, with the usual source, timestamp and
+// injections, rather than dropping the line as unparseable.
+func TestTruncatedJSONLinePublishesAMinimalEvent(t *testing.T) {
+	outputs, channel := truncationOutputs()
+	file := FlingInFile{
+		Path:       "/var/log/app.json",
+		IsJSON:     true,
+		Outputs:    []string{"test"},
+		Injections: []FlingInjection{{Field: "service", Value: "api"}},
+	}
+
+	cut := `{"level":"info","payload":"aaaa`
+	dispatchLine(&tailLine{Text: cut, Time: time.Now(), Truncated: true}, nil, file, outputs)
+	events := drainEvents(channel)
+
+	if len(events) != 1 {
+		t.Fatalf("got %d events for a truncated JSON line, want 1 (it must not be dropped)", len(events))
+	}
+	event := events[0]
+	if event["message"] != cut {
+		t.Errorf("message = %q, want the raw cut-off text %q", event["message"], cut)
+	}
+	if !eventHasFlag(event, lineTruncatedFlag) {
+		t.Errorf("log.flags = %v, want %q", event["log.flags"], lineTruncatedFlag)
+	}
+	for _, field := range []string{"fling.source", "@timestamp", "service"} {
+		if _, ok := event[field]; !ok {
+			t.Errorf("minimal event is missing %s", field)
+		}
+	}
+	if _, ok := event["level"]; ok {
+		t.Error("minimal event carries a field parsed from the cut-off JSON; it must not be parsed")
+	}
+}
+
+func TestTruncatedPlainLineIsFlagged(t *testing.T) {
+	outputs, channel := truncationOutputs()
+	file := FlingInFile{Path: "/var/log/app.log", Outputs: []string{"test"}}
+
+	dispatchLine(&tailLine{Text: "cut", Time: time.Now(), Truncated: true}, nil, file, outputs)
+	dispatchLine(&tailLine{Text: "whole", Time: time.Now()}, nil, file, outputs)
+	events := drainEvents(channel)
+
+	if len(events) != 2 {
+		t.Fatalf("got %d events, want 2", len(events))
+	}
+	if !eventHasFlag(events[0], lineTruncatedFlag) {
+		t.Errorf("truncated line: log.flags = %v, want %q", events[0]["log.flags"], lineTruncatedFlag)
+	}
+	if _, ok := events[1]["log.flags"]; ok {
+		t.Errorf("whole line carries log.flags %v; only a cut line is flagged", events[1]["log.flags"])
+	}
+}
+
+// For a multiline input the tailer's cap is the record's max_bytes, so a cut
+// line always meets the record limit and the existing drain takes over: the
+// record carrying it is flagged line_truncated as well, and the continuation
+// lines after it arrive as flagged drain chunks rather than as records of their
+// own or glued to the next one.
+func TestMultilineRecordWithATruncatedLineIsFlaggedAndDrained(t *testing.T) {
+	outputs, channel := truncationOutputs()
+	file := FlingInFile{
+		Path:    "/var/log/app.log",
+		Outputs: []string{"test"},
+		Multiline: &FlingMultiline{
+			StartPattern: `^START`,
+			Mode:         multilineModeHaltBefore,
+			TimeoutMS:    1000,
+			MaxBytes:     16,
+		},
+	}
+	aggregator := mustAggregator(t, *file.Multiline)
+
+	now := time.Now()
+	for _, line := range []*tailLine{
+		{Text: "START record", Time: now},
+		{Text: "  0123456789abcd", Time: now, Truncated: true}, // exactly the cap
+		{Text: "  rest of trace", Time: now},
+		{Text: "START next", Time: now},
+	} {
+		dispatchLine(line, aggregator, file, outputs)
+	}
+	if event, ok := aggregator.flush(); ok {
+		dispatchEvent(event, file, outputs)
+	}
+	events := drainEvents(channel)
+
+	var cut, drained, next map[string]interface{}
+	for _, event := range events {
+		text, _ := event["message"].(string)
+		switch {
+		case strings.Contains(text, "0123456789abcd"):
+			cut = event
+		case strings.Contains(text, "rest of trace"):
+			drained = event
+		case strings.HasPrefix(text, "START next"):
+			next = event
+		}
+	}
+	if cut == nil || drained == nil || next == nil {
+		t.Fatalf("missing an event; got %v", events)
+	}
+	if !eventHasFlag(cut, lineTruncatedFlag) {
+		t.Errorf("event with the cut line: log.flags = %v, want %q", cut["log.flags"], lineTruncatedFlag)
+	}
+	if !eventHasFlag(drained, multilineTruncatedFlag) {
+		t.Errorf("continuation after the cut line: log.flags = %v, want it drained as %q",
+			drained["log.flags"], multilineTruncatedFlag)
+	}
+	if strings.Contains(next["message"].(string), "rest of trace") {
+		t.Error("continuation of the cut record was glued onto the next record")
+	}
+	if _, ok := next["log.flags"]; ok {
+		t.Errorf("next record carries log.flags %v; it starts clean", next["log.flags"])
+	}
+}
+
+func TestLineCapFor(t *testing.T) {
+	tests := []struct {
+		name string
+		file FlingInFile
+		want int
+	}{
+		{"plain input uses the tailer default", FlingInFile{}, 0},
+		{"plain input with max_line_bytes", FlingInFile{MaxLineBytes: 4096}, 4096},
+		{"multiline input uses its max_bytes", FlingInFile{Multiline: &FlingMultiline{MaxBytes: 1000}}, 1000},
+		{"multiline input without max_bytes uses the multiline default",
+			FlingInFile{Multiline: &FlingMultiline{}}, defaultMultilineMaxBytes},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := lineCapFor(test.file); got != test.want {
+				t.Errorf("lineCapFor = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
+func TestValidateConfigLineCap(t *testing.T) {
+	multiline := &FlingMultiline{StartPattern: "^x", Mode: multilineModeHaltBefore, TimeoutMS: 500}
+	tests := []struct {
+		name    string
+		file    FlingInFile
+		wantErr bool
+	}{
+		{"max_line_bytes alone", FlingInFile{Path: "a", MaxLineBytes: 4096}, false},
+		{"negative max_line_bytes", FlingInFile{Path: "a", MaxLineBytes: -1}, true},
+		{"max_line_bytes at the 960 KiB ceiling", FlingInFile{Path: "a", MaxLineBytes: 983040}, false},
+		{"max_line_bytes above the 960 KiB ceiling", FlingInFile{Path: "a", MaxLineBytes: 983041}, true},
+		{"max_line_bytes with multiline: two limits that could disagree",
+			FlingInFile{Path: "a", MaxLineBytes: 4096, Multiline: multiline}, true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateConfig(FlingConfig{Input: FlingInput{Files: []FlingInFile{test.file}}})
+			if (err != nil) != test.wantErr {
+				t.Errorf("validateConfig error = %v, wantErr %v", err, test.wantErr)
+			}
+		})
+	}
+}
+
+// A cut line arriving with nothing buffered and no record to open is an orphan,
+// emitted on its own - and still a cut line. It must carry line_truncated, and on
+// an is_json input that flag is what keeps it from being parsed: its end is
+// missing, so parsing would fail and drop it. Exactly one event, raw and flagged.
+func TestMultilineOrphanTruncatedLineIsFlaggedAndNotParsed(t *testing.T) {
+	outputs, channel := truncationOutputs()
+	file := FlingInFile{
+		Path:    "/var/log/app.json",
+		IsJSON:  true,
+		Outputs: []string{"test"},
+		Multiline: &FlingMultiline{
+			StartPattern: `^\{"start"`,
+			Mode:         multilineModeHaltBefore,
+			TimeoutMS:    1000,
+			MaxBytes:     16,
+		},
+	}
+	aggregator := mustAggregator(t, *file.Multiline)
+
+	cut := `{"level":"info",` // exactly the cap, not a start line
+	dispatchLine(&tailLine{Text: cut, Time: time.Now(), Truncated: true}, aggregator, file, outputs)
+	if event, ok := aggregator.flush(); ok {
+		dispatchEvent(event, file, outputs)
+	}
+	events := drainEvents(channel)
+
+	if len(events) != 1 {
+		t.Fatalf("got %d events for a cut orphan line, want exactly 1: %v", len(events), events)
+	}
+	if events[0]["message"] != cut {
+		t.Errorf("message = %q, want the raw cut-off text %q", events[0]["message"], cut)
+	}
+	if !eventHasFlag(events[0], lineTruncatedFlag) {
+		t.Errorf("log.flags = %v, want %q", events[0]["log.flags"], lineTruncatedFlag)
+	}
+}
+
+// A cut line's discarded suffix is unknown, so what its prefix says about the
+// line's end decides nothing. With continue_past on a trailing backslash, a cut
+// line's prefix lacks the marker even when the full line had it; taking that as
+// the record's last line closed the record without the limit, and the rest of the
+// record shipped as unflagged orphans. A cut line is at the record limit by
+// construction, so the limit fires and the drain carries the rest.
+func TestMultilineTruncatedLineNeverClosesARecordByCondition(t *testing.T) {
+	a := mustAggregator(t, FlingMultiline{
+		StartPattern:     `^START`,
+		ConditionPattern: `\\$`,
+		Mode:             multilineModeContinuePast,
+		TimeoutMS:        1000,
+		MaxBytes:         16,
+	})
+
+	var events []aggregatedEvent
+	events = append(events, a.addLine(`START a \`, baseTime, false)...)
+	events = append(events, a.addLine(`  0123456789abcd`, baseTime, true)...) // its "\" was cut off
+	events = append(events, a.addLine(`  more \`, baseTime, false)...)
+	events = append(events, a.addLine(`  last`, baseTime, false)...)
+	events = append(events, a.addLine(`START next`, baseTime, false)...)
+	if event, ok := a.flush(); ok {
+		events = append(events, event)
+	}
+
+	assertTexts(t, events, []string{
+		"START a \\\n  0123456789abcd",
+		"  more \\\n  last",
+		"START next",
+	})
+	if !events[0].Truncated || !events[0].LineTruncated {
+		t.Errorf("record holding the cut line: Truncated=%v LineTruncated=%v, want both (the limit fired)",
+			events[0].Truncated, events[0].LineTruncated)
+	}
+	if !events[1].Truncated {
+		t.Error("rest of the cut record shipped unflagged; want it drained as truncated")
+	}
+	if events[2].Truncated || events[2].LineTruncated {
+		t.Errorf("next record is flagged (%+v); it starts clean", events[2])
+	}
+}
+
+// halt_with: a cut line whose prefix happens to match the terminator does not
+// close the record on that evidence - the limit fires instead, and the drain runs
+// to the next real terminator.
+func TestMultilineTruncatedLineDoesNotTerminateHaltWith(t *testing.T) {
+	a := mustAggregator(t, FlingMultiline{
+		StartPattern:     `^BEGIN`,
+		ConditionPattern: `END$`,
+		Mode:             multilineModeHaltWith,
+		TimeoutMS:        1000,
+		MaxBytes:         16,
+	})
+
+	var events []aggregatedEvent
+	events = append(events, a.addLine(`BEGIN`, baseTime, false)...)
+	events = append(events, a.addLine(`  abcdefghij END`, baseTime, true)...) // the full line went on
+	events = append(events, a.addLine(`  tail END`, baseTime, false)...)
+	events = append(events, a.addLine(`BEGIN next END`, baseTime, false)...)
+
+	assertTexts(t, events, []string{"BEGIN\n  abcdefghij END", "  tail END", "BEGIN next END"})
+	if !events[0].Truncated || !events[0].LineTruncated {
+		t.Errorf("cut record: %+v, want Truncated and LineTruncated", events[0])
+	}
+	if !events[1].Truncated {
+		t.Error("tail of the cut record is not flagged truncated")
+	}
+	if events[2].Truncated {
+		t.Error("the record after the drain is flagged")
+	}
+}
+
+// halt_before: a cut line whose kept prefix happens to match an end-anchored
+// condition is no record boundary - the full line went on past the match. It
+// must not close the buffered record and open one of its own; it joins the
+// buffered record, which the limit then cuts.
+func TestMultilineTruncatedLineDoesNotHaltBefore(t *testing.T) {
+	a := mustAggregator(t, FlingMultiline{
+		StartPattern:     `^REC`,
+		ConditionPattern: `x$`,
+		Mode:             multilineModeHaltBefore,
+		TimeoutMS:        1000,
+		MaxBytes:         16,
+	})
+
+	var events []aggregatedEvent
+	events = append(events, a.addLine(`REC 1`, baseTime, false)...)
+	events = append(events, a.addLine(`  aaaaaaaaaaaaax`, baseTime, true)...) // the full line went on
+	events = append(events, a.addLine(`  more`, baseTime, false)...)
+	events = append(events, a.addLine(`REC 2 x`, baseTime, false)...)
+	if event, ok := a.flush(); ok {
+		events = append(events, event)
+	}
+
+	assertTexts(t, events, []string{"REC 1\n  aaaaaaaaaaaaax", "  more", "REC 2 x"})
+	if !events[0].Truncated || !events[0].LineTruncated {
+		t.Errorf("record holding the cut line: %+v, want Truncated and LineTruncated", events[0])
+	}
+	if !events[1].Truncated {
+		t.Error("tail of the cut record is not flagged truncated")
+	}
+	if events[2].Truncated || events[2].LineTruncated {
+		t.Errorf("next record is flagged (%+v); it starts clean", events[2])
+	}
+}
+
+// continue_through: a cut line whose continuation marker was in the discarded
+// suffix is not evidence the record ended. It must not flush the buffered
+// record and ship itself as an orphan; it joins the record, which the limit
+// then cuts.
+func TestMultilineTruncatedLineDoesNotEndContinueThrough(t *testing.T) {
+	a := mustAggregator(t, FlingMultiline{
+		StartPattern:     `^START`,
+		ConditionPattern: `;$`,
+		Mode:             multilineModeContinueThrough,
+		TimeoutMS:        1000,
+		MaxBytes:         16,
+	})
+
+	var events []aggregatedEvent
+	events = append(events, a.addLine(`START;`, baseTime, false)...)
+	events = append(events, a.addLine(`  0123456789abcd`, baseTime, true)...) // its ";" was cut off
+	events = append(events, a.addLine(`  more;`, baseTime, false)...)
+	events = append(events, a.addLine(`START next`, baseTime, false)...)
+	if event, ok := a.flush(); ok {
+		events = append(events, event)
+	}
+
+	assertTexts(t, events, []string{"START;\n  0123456789abcd", "  more;", "START next"})
+	if !events[0].Truncated || !events[0].LineTruncated {
+		t.Errorf("record holding the cut line: %+v, want Truncated and LineTruncated", events[0])
+	}
+	if !events[1].Truncated {
+		t.Error("tail of the cut record is not flagged truncated")
+	}
+	if events[2].Truncated || events[2].LineTruncated {
+		t.Errorf("next record is flagged (%+v); it starts clean", events[2])
+	}
+}
+
+// A cut line that is its record's only line was cut - its end is gone - so the
+// record is truncated, not merely oversized: oversized says nothing was cut.
+func TestMultilineTruncatedLoneLineIsTruncatedNotOversized(t *testing.T) {
+	a := mustAggregator(t, FlingMultiline{
+		StartPattern: `^START`,
+		Mode:         multilineModeHaltBefore,
+		TimeoutMS:    1000,
+		MaxBytes:     16,
+	})
+
+	events := a.addLine(`START 0123456789`, baseTime, true)
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1: %+v", len(events), events)
+	}
+	if !events[0].Truncated || !events[0].LineTruncated {
+		t.Errorf("cut lone line: Truncated=%v LineTruncated=%v, want both", events[0].Truncated, events[0].LineTruncated)
+	}
+	if events[0].Oversized {
+		t.Error("cut lone line flagged oversized, which says nothing was cut")
+	}
+}
+
+// multiline's max_bytes is the input's line cap, so it gets the same bound as
+// max_line_bytes: 960 KiB, so no line fails to fit a default 1 MiB NATS
+// message once wrapped in its event.
+func TestValidateConfigBoundsMultilineMaxBytes(t *testing.T) {
+	for _, test := range []struct {
+		maxBytes int
+		wantErr  bool
+	}{
+		{983040, false},
+		{983041, true},
+	} {
+		multiline := &FlingMultiline{StartPattern: "^x", Mode: multilineModeHaltBefore, TimeoutMS: 500, MaxBytes: test.maxBytes}
+		err := validateConfig(FlingConfig{Input: FlingInput{Files: []FlingInFile{{Path: "a", Multiline: multiline}}}})
+		if (err != nil) != test.wantErr {
+			t.Errorf("max_bytes %d: validateConfig error = %v, wantErr %v", test.maxBytes, err, test.wantErr)
+		}
+	}
 }

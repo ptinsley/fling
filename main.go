@@ -4,36 +4,41 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math/rand"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
-	"cloud.google.com/go/pubsub"
+	"cloud.google.com/go/pubsub/v2"
+	vkit "cloud.google.com/go/pubsub/v2/apiv1"
 	"github.com/alecthomas/kingpin/v2"
-	"github.com/hpcloud/tail"
+	gax "github.com/googleapis/gax-go/v2"
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/api/option"
 )
 
 var (
-	configFile  = kingpin.Flag("config", "Configuration file").Required().Short('c').String()
-	debugFlag   = kingpin.Flag("debug", "Enable Debug Logging").Short('d').Bool()
-	inotifyFlag = kingpin.Flag("inotify", "Enable iNotify file monitoring").Short('i').Bool()
-	version     = "master" //overridden by build system, master as default
+	configFile      = kingpin.Flag("config", "Configuration file").Required().Short('c').String()
+	debugFlag       = kingpin.Flag("debug", "Enable Debug Logging").Short('d').Bool()
+	inotifyFlag     = kingpin.Flag("inotify", "Deprecated and ignored: files are always polled").Short('i').Bool()
+	shutdownTimeout = kingpin.Flag("shutdown-timeout",
+		"How long to spend shipping what is already written after SIGTERM or SIGINT before exiting").
+		Default("10s").Duration()
+	version = "master" //overridden by build system, master as default
 )
 
 /*
 Todo:
-- See if I can get hpcloud/tail to use logrus?
 - lots of error handling
 - config param defaults
-- add signal handler support
 */
 
 // FlingEvent - struct to hold events and any further tracking fields needed
@@ -130,6 +135,7 @@ type FlingInFile struct {
 	Outputs           []string         `json:"outputs"`
 	Injections        []FlingInjection `json:"injections"`
 	Multiline         *FlingMultiline  `json:"multiline,omitempty"`
+	MaxLineBytes      int              `json:"max_line_bytes,omitempty"`
 }
 
 // FlingMultiline - joins log records that span several physical lines into one
@@ -170,6 +176,8 @@ const (
 	// than MaxBytes was set to allow.
 	multilineOversizedFlag = "multiline_oversized_line"
 
+	lineTruncatedFlag = "line_truncated"
+
 	defaultMultilineMaxLines = 500
 	defaultMultilineMaxBytes = 262144
 
@@ -179,16 +187,11 @@ const (
 	minFlushCheckInterval = 50 * time.Millisecond
 	maxFlushCheckInterval = 250 * time.Millisecond
 
-	// tailRecycleInterval - how often a tail is torn down and rebuilt to release
-	// handles held on rotated files.
-	tailRecycleInterval = time.Hour
-	// tailRecycleQuietWindow - how quiet a file has to be before a due recycle
-	// happens on an aggregating tail. The rebuilt tail seeks to the end of the
-	// file, so a line written across the teardown is lost; waiting for a lull keeps
-	// that window empty, and matches the silence the non-aggregating path relies on.
-	tailRecycleQuietWindow = 5 * time.Second
-	// tailRetryInterval - backoff before retrying a file that could not be tailed.
-	tailRetryInterval = 10 * time.Second
+	// Bounds on messages handed to the Pub/Sub client but not yet acknowledged.
+	// Past either, publishing blocks until earlier messages settle. The byte
+	// bound matters for multiline sources, whose records run to max_bytes.
+	pubSubMaxOutstandingMessages = 1000
+	pubSubMaxOutstandingBytes    = 64 << 20
 )
 
 // FlingInjection - fields to add to the log line
@@ -215,6 +218,10 @@ func main() {
 		log.SetLevel(log.DebugLevel)
 	}
 
+	if *inotifyFlag {
+		log.Warn("-i/--inotify is deprecated and ignored: files are always polled")
+	}
+
 	var config, err = loadConfig(*configFile)
 	if err != nil {
 		log.WithFields(log.Fields{
@@ -230,17 +237,215 @@ func main() {
 		os.Exit(-1)
 	}
 
-	//var outputs map[string]interface{}
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stopSignals()
+	life := newLifecycle(ctx)
+
 	//start up go routines for any outputs
-	outputChannels := handleOutputs(config.Output)
+	outputChannels := handleOutputs(config.Output, life)
 
 	//start up go routines for any rotations requested
 	handleRotations(config.Rotations)
 
 	//setup handlers for all of the files to be watched
-	handleInputs(config.Input, outputChannels)
+	handleInputs(config.Input, outputChannels, life)
 
-	select {} //Take a big nap FIXME: add signal handlers down the road
+	<-ctx.Done()
+	// Restore default signal handling, so a second signal kills fling at once
+	// if the drain below is taking too long for whoever is waiting.
+	stopSignals()
+
+	if !life.shutdown(outputChannels, *shutdownTimeout) {
+		os.Exit(1)
+	}
+	log.Info("Shutdown complete")
+}
+
+// lifecycle - what shutdown needs to stop fling in order. Inputs are told to
+// finish when shutdown closes finish, and aborted if they miss their deadline;
+// outputs run until their channels are closed, which can only happen once every
+// input has stopped sending to them.
+type lifecycle struct {
+	// ctx is done once the signal arrives. It stops new work from starting -
+	// a glob input stops looking for files - but inputs do not finish on it.
+	ctx     context.Context
+	inputs  sync.WaitGroup
+	outputs sync.WaitGroup
+
+	// finish is closed by shutdown, once it has sampled the failure baseline,
+	// to have every input deliver what is written and return. Were inputs to
+	// finish on ctx instead, one could flush its last record and have the
+	// publish fail before shutdown sampled the baseline, and the loss would go
+	// unreported in the exit status.
+	finish chan struct{}
+
+	// abort is closed when inputs miss their share of the shutdown timeout.
+	// File workers then stop waiting on full output channels, stop their
+	// tailers, and exit, so the outputs still get their turn to flush.
+	abort chan struct{}
+	// dropped counts event deliveries abandoned because of the abort, one per
+	// output an event was bound for.
+	dropped atomic.Int64
+
+	// publishFailures counts publishes that failed for good, across every
+	// Pub/Sub output, for the life of the process.
+	publishFailures atomic.Int64
+}
+
+func newLifecycle(ctx context.Context) *lifecycle {
+	return &lifecycle{ctx: ctx, finish: make(chan struct{}), abort: make(chan struct{})}
+}
+
+// router - what file inputs hand their events to
+func (l *lifecycle) router(channels map[string]interface{}) *router {
+	return &router{channels: channels, abort: l.abort, dropped: &l.dropped}
+}
+
+// maxOutputGrace caps how much of the shutdown timeout is held back from the
+// inputs, so the outputs have time to flush what they did deliver.
+const maxOutputGrace = 2 * time.Second
+
+// outputGrace - the part of the shutdown timeout reserved for outputs: a quarter
+// of it, at most maxOutputGrace.
+func outputGrace(timeout time.Duration) time.Duration {
+	if grace := timeout / 4; grace < maxOutputGrace {
+		return grace
+	}
+
+	return maxOutputGrace
+}
+
+// shutdown ships what is already written and exits the workers in order: every
+// input delivers its files to EOF and flushes assembling records, then each
+// output drains its channel and flushes its client. Inputs get the timeout less
+// outputGrace; one still delivering then is aborted, and what it drops is
+// counted, so that events already queued from healthy inputs are still flushed.
+// It reports whether everything finished within timeout with nothing lost along
+// the way.
+func (l *lifecycle) shutdown(outputChannels map[string]interface{}, timeout time.Duration) bool {
+	log.WithFields(log.Fields{"timeout": timeout}).Info("Shutting down: shipping what is already written")
+	deadline, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	inputDeadline, cancelInputs := context.WithTimeout(deadline, timeout-outputGrace(timeout))
+	defer cancelInputs()
+	// Sampled before the inputs are released, so that everything they publish
+	// from here on - every record flushed on shutdown included - is counted as
+	// lost if it fails.
+	failuresBefore := l.publishFailures.Load()
+	close(l.finish)
+	clean := true
+
+	if !waitOrDone(&l.inputs, inputDeadline.Done()) {
+		clean = false
+		log.WithFields(log.Fields{
+			"timeout":      timeout,
+			"output_grace": outputGrace(timeout),
+		}).Error("Inputs did not finish in time; aborting them")
+		close(l.abort)
+
+		// An aborted input exits without waiting on anything, so this is quick;
+		// but until it has, it may still send, and the channels must stay open.
+		if !waitOrDone(&l.inputs, deadline.Done()) {
+			log.WithFields(log.Fields{"timeout": timeout}).Error("Inputs did not stop after the abort; queued events are lost")
+
+			return false
+		}
+
+		log.WithFields(log.Fields{
+			"dropped_events": l.dropped.Load(),
+		}).Error("Events dropped by the input abort; lines not yet read from the files are lost too and not counted")
+	}
+
+	for _, channel := range outputChannels {
+		if c, ok := channel.(chan FlingEvent); ok {
+			close(c)
+		}
+	}
+
+	if !waitOrDone(&l.outputs, deadline.Done()) {
+		log.WithFields(log.Fields{"timeout": timeout}).Error("Outputs did not flush before the shutdown timeout; queued events are lost")
+
+		return false
+	}
+
+	// Every output has finished, so every publish has settled and the count is
+	// final. Failures from before the signal were logged as they happened.
+	total := l.publishFailures.Load()
+	if failed := total - failuresBefore; failed > 0 {
+		log.WithFields(log.Fields{
+			"failed_publishes":       failed,
+			"failed_publishes_total": total,
+		}).Error("Publishes failed during shutdown; those events are lost")
+
+		return false
+	}
+
+	return clean
+}
+
+// waitOrDone reports whether wg finished before stop was closed
+func waitOrDone(wg *sync.WaitGroup, stop <-chan struct{}) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-stop:
+		return false
+	}
+}
+
+// router - hands a file input's events to the outputs it names. Until abort is
+// closed it waits on a full output channel, which is how a slow output pushes
+// back on the tail; after, it stops delivering and counts what it drops.
+type router struct {
+	channels map[string]interface{}
+	// abort may be nil, which never fires.
+	abort   <-chan struct{}
+	dropped *atomic.Int64
+	// sending - if set, called by send before it offers an event. Only tests
+	// set it, before the router is used.
+	sending func()
+}
+
+// aborted reports whether the abort has fired
+func (r *router) aborted() bool {
+	select {
+	case <-r.abort:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *router) send(channel chan FlingEvent, event FlingEvent) {
+	if r.sending != nil {
+		r.sending()
+	}
+
+	// Checked on its own first: a channel with room would otherwise win the
+	// select below half the time, and an aborted input is meant to stop.
+	if r.aborted() {
+		r.drop()
+
+		return
+	}
+
+	select {
+	case channel <- event:
+	case <-r.abort:
+		r.drop()
+	}
+}
+
+func (r *router) drop() {
+	if r.dropped != nil {
+		r.dropped.Add(1)
+	}
 }
 
 func loadConfig(path string) (FlingConfig, error) {
@@ -256,13 +461,41 @@ func loadConfig(path string) (FlingConfig, error) {
 	return config, parseError
 }
 
-// validateConfig - fail at startup rather than per-line on a bad multiline block
+// maxLineBytesLimit - the largest line cap an input may set, through
+// max_line_bytes or multiline's max_bytes: the tailer's default cap, 960 KiB.
+// It bounds the raw line, sized so an ordinary line's event fits a default 1 MiB
+// NATS message. It does not bound the encoded event: escaping can grow it, and a
+// multiline record can overshoot max_bytes by one line. Outputs with a hard
+// limit check the encoded size themselves.
+const maxLineBytesLimit = tailMaxLine
+
+// validateConfig - fail at startup on config that would otherwise fail later: a
+// bad multiline block on every line, duplicate output names at shutdown
 func validateConfig(config FlingConfig) error {
+	if err := validateOutputNames(config.Output); err != nil {
+		return err
+	}
+
 	files := append(append([]FlingInFile{}, config.Input.Files...), config.Files...)
 
 	for _, file := range files {
+		if file.MaxLineBytes < 0 {
+			return fmt.Errorf("input file %q: max_line_bytes must not be negative", file.Path)
+		}
+		if file.MaxLineBytes > maxLineBytesLimit {
+			return fmt.Errorf("input file %q: max_line_bytes %d is above %d (960 KiB): the most a line may be is 960 KiB, sized to fit a default 1 MiB NATS message",
+				file.Path, file.MaxLineBytes, maxLineBytesLimit)
+		}
 		if file.Multiline == nil {
 			continue
+		}
+		if file.MaxLineBytes != 0 {
+			return fmt.Errorf("input file %q: max_line_bytes cannot be combined with multiline; multiline's max_bytes is the line limit for that input", file.Path)
+		}
+		// max_bytes is this input's line cap, so it is bounded the same way.
+		if file.Multiline.MaxBytes > maxLineBytesLimit {
+			return fmt.Errorf("input file %q: multiline max_bytes %d is above %d (960 KiB): the most a line may be is 960 KiB, sized to fit a default 1 MiB NATS message",
+				file.Path, file.Multiline.MaxBytes, maxLineBytesLimit)
 		}
 
 		if _, err := newMultilineAggregator(*file.Multiline); err != nil {
@@ -273,20 +506,53 @@ func validateConfig(config FlingConfig) error {
 	return nil
 }
 
-func handleInputs(input FlingInput, outputChannels map[string]interface{}) {
-	handleInFiles(input.Files, outputChannels)
+// validateOutputNames - inputs address outputs by name across every output type,
+// so a name may be declared once. Each declaration starts a worker, but the
+// channel map keeps one per name; the other worker's channel is never closed and
+// shutdown waits on it until the deadline.
+func validateOutputNames(output FlingOutput) error {
+	type declared struct{ kind, name string }
+
+	var outputs []declared
+	for _, o := range output.PubSubs {
+		outputs = append(outputs, declared{"pubsub", o.Name})
+	}
+	for _, o := range output.Loggers {
+		outputs = append(outputs, declared{"logger", o.Name})
+	}
+	for _, o := range output.Elastics {
+		outputs = append(outputs, declared{"elasticsearch", o.Name})
+	}
+	for _, o := range output.BigQueries {
+		outputs = append(outputs, declared{"bigquery", o.Name})
+	}
+
+	firstKind := make(map[string]string, len(outputs))
+	for _, o := range outputs {
+		if kind, seen := firstKind[o.name]; seen {
+			return fmt.Errorf("output name %q is declared more than once (as %s and as %s); output names must be unique across all output types",
+				o.name, kind, o.kind)
+		}
+		firstKind[o.name] = o.kind
+	}
+
+	return nil
+}
+
+func handleInputs(input FlingInput, outputChannels map[string]interface{}, life *lifecycle) {
+	handleInFiles(input.Files, life.router(outputChannels), life)
 	//handleInPubSub(input.PubSubs, outputChannels)
 }
 
-func handleOutputs(outputs FlingOutput) map[string]interface{} {
+func handleOutputs(outputs FlingOutput, life *lifecycle) map[string]interface{} {
 	var channels map[string]interface{}
 	channels = make(map[string]interface{})
 
-	for k, v := range handleOutPubSubs(outputs.PubSubs) {
+	for k, v := range handleOutPubSubs(outputs.PubSubs, life) {
 		channels[k] = v
 	}
 
-	for k, v := range handleOutLoggers(outputs.Loggers) {
+	for k, v := range handleOutLoggers(outputs.Loggers, life) {
 		channels[k] = v
 	}
 	/*
@@ -383,22 +649,25 @@ func outputBigQueryWorker(output FlingOutBigQuery, channel chan FlingEvent) {
 	}
 }
 
-func handleOutLoggers(outputs []FlingOutLogger) map[string]interface{} {
+func handleOutLoggers(outputs []FlingOutLogger, life *lifecycle) map[string]interface{} {
 	var channels map[string]interface{}
 	channels = make(map[string]interface{})
 
 	for _, output := range outputs {
 		channels[output.Name] = make(chan FlingEvent, 1000)
-		go outputLoggerWorker(output.Name, output.IsEnabled, channels[output.Name].(chan FlingEvent))
+		life.outputs.Add(1)
+		go func(name string, isEnabled bool, channel chan FlingEvent) {
+			defer life.outputs.Done()
+			outputLoggerWorker(name, isEnabled, channel)
+		}(output.Name, output.IsEnabled, channels[output.Name].(chan FlingEvent))
 	}
 
 	return channels
 }
 
+// outputLoggerWorker - runs until its channel is closed on shutdown
 func outputLoggerWorker(name string, isEnabled bool, channel chan FlingEvent) {
-	for {
-		event := <-channel
-
+	for event := range channel {
 		if isEnabled {
 			log.WithFields(log.Fields{
 				"OutputName": name,
@@ -408,19 +677,25 @@ func outputLoggerWorker(name string, isEnabled bool, channel chan FlingEvent) {
 	}
 }
 
-func handleOutPubSubs(outputs []FlingOutPubSub) map[string]interface{} {
+func handleOutPubSubs(outputs []FlingOutPubSub, life *lifecycle) map[string]interface{} {
 	var channels map[string]interface{}
 	channels = make(map[string]interface{})
 
 	for _, output := range outputs {
 		channels[output.Name] = make(chan FlingEvent, 1000)
-		go pubSubOutWorker(output.Project, output.Topic, output.AuthFile, channels[output.Name].(chan FlingEvent))
+		life.outputs.Add(1)
+		go func(output FlingOutPubSub, channel chan FlingEvent) {
+			defer life.outputs.Done()
+			pubSubOutWorker(output.Project, output.Topic, output.AuthFile, channel, &life.publishFailures)
+		}(output, channels[output.Name].(chan FlingEvent))
 	}
 
 	return channels
 }
 
-func pubSubOutWorker(project string, topicName string, authfile string, channel chan FlingEvent) {
+// pubSubOutWorker - publishes every event from channel until it is closed,
+// counting each publish that fails for good in failures.
+func pubSubOutWorker(project string, topicName string, authfile string, channel chan FlingEvent, failures *atomic.Int64) {
 	ctx := context.Background()
 
 	if project == "" {
@@ -432,15 +707,7 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 		panic("Invalid Config")
 	}
 
-	var pubSubClient *pubsub.Client
-	var err error
-
-	if authfile == "" {
-		pubSubClient, err = pubsub.NewClient(ctx, project)
-	} else {
-		pubSubClient, err = pubsub.NewClient(ctx, project, option.WithCredentialsFile(authfile))
-	}
-
+	pubSubClient, err := newPubSubClient(ctx, project, authfile)
 	if err != nil {
 		log.WithFields(log.Fields{
 			"project":   project,
@@ -450,27 +717,118 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 		panic("Couldn't authenticate to pubsub")
 	}
 
-	topic := pubSubClient.Topic(topicName)
-	defer topic.Stop()
+	publisher := newPublisher(pubSubClient, topicName)
 
-	//send hello message to topic to keep track of what clients, versions etc.. are sending in data
-	// Run this in a go routine to avoid a race condition with inputs filling the channel
-	go createPubSubInitMsg(topicName, channel)
+	results := make(chan publishResult, pubSubMaxOutstandingMessages)
+	resultsDone := make(chan struct{})
+	go func() {
+		defer close(resultsDone)
+		logPublishResults(ctx, results, failures)
+	}()
 
-	for {
-		event := <-channel
+	// Runs once the channel is closed on shutdown: Stop sends whatever is
+	// still batched and waits for it, then every result is settled and
+	// logged, and only then is the client's connection released, before the
+	// worker reports itself done.
+	defer func() {
+		publisher.Stop()
+		close(results)
+		<-resultsDone
 
+		if closeErr := pubSubClient.Close(); closeErr != nil {
+			log.WithFields(log.Fields{
+				"topic": topicName,
+				"error": closeErr,
+			}).Warn("Could not close pubsub client")
+		}
+	}()
+
+	//send hello message to topic to keep track of what clients, versions etc.. are sending in data.
+	// Published directly rather than through the channel, which inputs may
+	// already be filling and which is closed on shutdown.
+	if initMessage, err := json.Marshal(pubSubInitEntry(topicName)); err == nil {
+		results <- publisher.Publish(ctx, &pubsub.Message{Data: initMessage})
+		log.WithFields(log.Fields{"topic": topicName}).Info("PubSub Init message queued")
+	}
+
+	for event := range channel {
 		message, marshalErr := json.Marshal(event.JSON)
 		if marshalErr != nil {
-			log.Error("Event Marshalling for pub/sub submission failed")
-			return
+			// Skip the event, not the output: returning here used to end
+			// publishing for the life of the process.
+			log.WithFields(log.Fields{
+				"error": marshalErr,
+			}).Error("Event Marshalling for pub/sub submission failed")
+
+			continue
 		}
-		result := topic.Publish(ctx, &pubsub.Message{
+
+		results <- publisher.Publish(ctx, &pubsub.Message{
 			Data: message,
 		})
+	}
+}
 
+// newPubSubClient - a client whose Publish RPC retries retryable errors until
+// they succeed. The generated client gives every Publish whose context has no
+// deadline a 60s gax.WithTimeout covering all of its attempts; appending a zero
+// timeout here, after the defaults, removes it. Which codes are retried is left
+// at the client's defaults: Unavailable, DeadlineExceeded, ResourceExhausted and
+// the like retry with backoff, while PermissionDenied, NotFound and
+// InvalidArgument fail at once.
+func newPubSubClient(ctx context.Context, project string, authfile string) (*pubsub.Client, error) {
+	config := &pubsub.ClientConfig{
+		TopicAdminCallOptions: &vkit.TopicAdminCallOptions{
+			Publish: []gax.CallOption{gax.WithTimeout(0)},
+		},
+	}
+
+	var opts []option.ClientOption
+	if authfile != "" {
+		opts = append(opts, option.WithCredentialsFile(authfile))
+	}
+
+	return pubsub.NewClientWithConfig(ctx, project, config, opts...)
+}
+
+// newPublisher - batch and publish asynchronously. Waiting on each result capped
+// fling at one round trip per message - tens a second - so a busy file backed
+// up, blocked the tailer and shipped late.
+//
+// A slow or unreachable Pub/Sub pushes back on the tail instead of dropping
+// events or growing memory without bound. Retryable failures retry until they
+// succeed: Timeout 0 leaves each bundle without a deadline, and newPubSubClient
+// removes the RPC's own. Until they succeed their messages hold flow control,
+// which blocks rather than the library's default of ignoring the limit, so
+// Publish blocks, the output channel fills, and the file worker stops reading.
+// Only a non-retryable error fails a message, and logPublishResults logs it.
+func newPublisher(client *pubsub.Client, topicName string) *pubsub.Publisher {
+	publisher := client.Publisher(topicName)
+	publisher.PublishSettings.Timeout = 0
+	publisher.PublishSettings.FlowControlSettings = pubsub.FlowControlSettings{
+		MaxOutstandingMessages: pubSubMaxOutstandingMessages,
+		MaxOutstandingBytes:    pubSubMaxOutstandingBytes,
+		LimitExceededBehavior:  pubsub.FlowControlBlock,
+	}
+
+	return publisher
+}
+
+// publishResult - what logPublishResults needs of a *pubsub.PublishResult, so a
+// test can hand it settled results without a server.
+type publishResult interface {
+	Get(ctx context.Context) (serverID string, err error)
+}
+
+// logPublishResults - report each publish as it settles. The client retries
+// retryable errors until they succeed, so an error here is a non-retryable one
+// (PermissionDenied, NotFound, ...) and the event is lost. Each one is counted in
+// failures, so shutdown can report whether it lost events.
+func logPublishResults(ctx context.Context, results <-chan publishResult, failures *atomic.Int64) {
+	for result := range results {
 		id, err := result.Get(ctx)
 		if err != nil {
+			failures.Add(1)
 			log.WithFields(log.Fields{
 				"error": err,
 			}).Error("Failed to publish message")
@@ -479,7 +837,6 @@ func pubSubOutWorker(project string, topicName string, authfile string, channel 
 				"id": id,
 			}).Debug("Published Message")
 		}
-
 	}
 }
 
@@ -510,7 +867,7 @@ func handleElasticTemplate(config FlingOutElastic) {
 
 }
 
-func createPubSubInitMsg(topicName string, channel chan FlingEvent) {
+func pubSubInitEntry(topicName string) map[string]interface{} {
 	var logEntry map[string]interface{}
 	logEntry = make(map[string]interface{})
 	hostname, _ := os.Hostname()
@@ -521,27 +878,37 @@ func createPubSubInitMsg(topicName string, channel chan FlingEvent) {
 	logEntry["@timestamp"] = get3339Time()
 	logEntry["message"] = "Starting up Fling PubSub Output"
 
-	channel <- FlingEvent{JSON: logEntry}
-	log.WithFields(log.Fields{"topic": topicName}).Info("PubSub Init message queued")
+	return logEntry
 }
 
-func handleInFiles(files []FlingInFile, outputs map[string]interface{}) {
+func handleInFiles(files []FlingInFile, outputs *router, life *lifecycle) {
 	for _, file := range files {
 		if file.IsGlob {
-			go fileInGlobWatcher(file, outputs)
-
+			life.inputs.Add(1)
+			go func(file FlingInFile) {
+				defer life.inputs.Done()
+				fileInGlobWatcher(file, outputs, life)
+			}(file)
 		} else {
-			startFileWorker(file, outputs)
+			startFileWorker(file, outputs, life, nil)
 		}
 	}
 }
 
-func fileInGlobWatcher(file FlingInFile, outputs map[string]interface{}) {
+// fileInGlobWatcher - starts a worker for each new match until shutdown. It holds
+// its own place in life.inputs while starting them, so a worker's Add always
+// lands while the count is above zero.
+func fileInGlobWatcher(file FlingInFile, outputs *router, life *lifecycle) {
 	if file.GlobInterval == 0 {
 		file.GlobInterval = 30
 	}
-	watchedPaths := make(map[string]bool)
 	var globPattern = file.Path
+	// The workers of one glob share a registry: a file rotated to a name the
+	// pattern also matches is read once, by whichever worker had it first,
+	// and not again under its new name - while it drains or after.
+	registry := newFileRegistry()
+	registry.pattern = globPattern
+	watch := newGlobWatch(registry)
 
 	for {
 		log.WithFields(log.Fields{
@@ -549,195 +916,231 @@ func fileInGlobWatcher(file FlingInFile, outputs map[string]interface{}) {
 		}).Debug("Checking for new files in glob")
 
 		paths, _ := filepath.Glob(globPattern)
-		for _, path := range paths {
+		for _, path := range watch.newPaths(paths) {
 			file.Path = path
-
-			if _, exists := watchedPaths[file.Path]; !exists {
-				watchedPaths[file.Path] = true
-				startFileWorker(file, outputs)
-			}
+			startFileWorker(file, outputs, life, registry)
 		}
 
-		time.Sleep(time.Duration(file.GlobInterval) * time.Second)
+		select {
+		case <-time.After(time.Duration(file.GlobInterval) * time.Second):
+		case <-life.ctx.Done():
+			return
+		}
 	}
 
 }
 
-func startFileWorker(file FlingInFile, outputs map[string]interface{}) {
+// startFileWorker - registry is shared by the workers of one glob input, and nil
+// for a single file.
+func startFileWorker(file FlingInFile, outputs *router, life *lifecycle, registry *fileRegistry) {
 	log.WithFields(log.Fields{
 		"path": file.Path,
 	}).Info("Adding tail for file")
-	go fileInWorker(file, outputs)
+	life.inputs.Add(1)
+	go func() {
+		defer life.inputs.Done()
+		fileInWorker(file, outputs, life.finish, registry)
+	}()
 }
 
-func fileInWorker(file FlingInFile, outputs map[string]interface{}) {
+// fileInWorker - tails one path until finish is closed, then delivers what is
+// already written, flushes what is still assembling, and returns. If shutdown
+// aborts it first, it abandons the rest and returns at once.
+func fileInWorker(file FlingInFile, outputs *router, finish <-chan struct{}, registry *fileRegistry) {
+	t := newTailer(file.Path, file.ReadFromBeginning, lineCapFor(file), registry)
+	shutdown := finish
+
+	log.Info("tailed log")
+
+	aggregators := newSourceAggregators(file)
+
+	// Only armed when aggregating; a nil channel blocks forever in a select, so
+	// the non-multiline path never wakes up for this.
+	var flushTick <-chan time.Time
+	if aggregators != nil {
+		flushTicker := time.NewTicker(aggregators.flushInterval)
+		defer flushTicker.Stop()
+		flushTick = flushTicker.C
+	}
+
 	for {
-		tailConfig := tail.Config{Follow: true, ReOpen: true, Poll: !*inotifyFlag}
-		if !file.ReadFromBeginning {
-			tailConfig.Location = &tail.SeekInfo{Offset: 0, Whence: io.SeekEnd}
+		// Checked on its own first, as router.send does: with a line also
+		// ready the select below would pick it half the time, feeding the
+		// router lines it only drops, turn after turn, before the abort won.
+		if outputs.aborted() {
+			abortInput(t, aggregators, file, outputs)
+
+			return
 		}
 
-		t, tailErr := tail.TailFile(file.Path, tailConfig)
+		select {
+		case <-shutdown:
+			// Finish rather than Stop: deliver everything written so far,
+			// then Lines closes and the case below returns.
+			t.Finish()
+			shutdown = nil
+		case <-outputs.abort:
+			abortInput(t, aggregators, file, outputs)
 
-		if tailErr != nil {
-			log.WithFields(log.Fields{
-				"path":  file.Path,
-				"error": tailErr,
-			}).Error("Couldn't tail file")
+			return
+		case line, ok := <-t.Lines:
+			if !ok {
+				// Anything still assembling was cut short by the shutdown, not
+				// completed by its own delimiter.
+				aggregators.retireAll(file, outputs)
+				if !isClosed(finish) {
+					log.WithFields(log.Fields{"path": file.Path}).Error("Tailer exited unexpectedly")
+				}
 
-			// There is no tail to read from, so back off rather than falling
-			// through and dereferencing it.
-			time.Sleep(tailRetryInterval)
-
-			continue
-		}
-
-		log.Info("tailed log")
-
-		var aggregator *multilineAggregator
-		if file.Multiline != nil {
-			var aggErr error
-			aggregator, aggErr = newMultilineAggregator(*file.Multiline)
-			if aggErr != nil {
-				//Config is validated at startup, so reaching this means a bug
-				log.WithFields(log.Fields{
-					"path":  file.Path,
-					"error": aggErr,
-				}).Fatal("Couldn't build multiline aggregator")
+				return
 			}
-		}
 
-		// Only armed when aggregating; a nil channel blocks forever in a select, so
-		// the non-multiline path never wakes up for this. While aggregating it also
-		// carries the recycle deadline, which cannot be a timer in the select - see
-		// the recycle comment below.
-		var flushTicker *time.Ticker
-		var flushTick <-chan time.Time
-		if aggregator != nil {
-			flushTicker = time.NewTicker(aggregator.flushInterval())
-			flushTick = flushTicker.C
-		}
+			if line.End {
+				// A file the tailer will not read again: a rotated file that
+				// finished draining, or the content before a copytruncate.
+				// Anything still assembling from it was cut short, since no
+				// more of it is coming.
+				aggregators.retire(line.Source, file, outputs)
 
-		recycleAt := time.Now().Add(tailRecycleInterval)
-		lastLine := time.Now()
-
-		reopen := false
-
-	Processing:
-		for {
-			select {
-			case line := <-t.Lines:
-				if line == nil {
-					// Lines was closed, so the tailer goroutine has already exited
-					// and there is nothing left to drain. This happens on a watcher
-					// error or a permanently failed reopen, which can land
-					// mid-record - flush or the buffered head of the record dies
-					// with the tail.
-					flushPartialAndDispatch(aggregator, file, outputs)
-
-					// Back off before re-tailing. This is the reachable failure
-					// path - TailFile only returns an error when MustExist is set,
-					// which fling never does - so without a delay a permanently
-					// missing file spins hot.
-					reopen = true
-
-					break Processing
-				}
-
-				lastLine = line.Time
-				dispatchLine(line, aggregator, file, outputs)
-			case tick := <-flushTick:
-				if event, ok := aggregator.idleFlush(tick); ok {
-					dispatchEvent(event, file, outputs)
-				}
-
-				// The recycle deadline has to be absolute on this path. Deriving it
-				// from a timer in the select re-arms it on every wake-up, and the
-				// flush ticker above wakes this loop several times a second, so an
-				// aggregating tail would never be recycled at all. Wait for the file
-				// to fall quiet first: it stands in for the silence the timer used to
-				// guarantee, keeping the teardown out of the way of a line in flight
-				// and out of the way of the seek-to-end the rebuilt tail performs.
-				//
-				// Read the clock rather than trusting the tick. A Ticker drops ticks
-				// when this loop stalls - dispatch blocks whenever an output channel
-				// fills - so the tick time can be arbitrarily stale, and a stale one
-				// here defers the recycle for as long as the stall lasts. A stale tick
-				// only delays an idle flush by one interval, so idleFlush above can
-				// keep using it.
-				now := time.Now()
-				if now.Before(recycleAt) || now.Sub(lastLine) < tailRecycleQuietWindow {
-					continue
-				}
-
-				// Kill and drain rather than Stop(). tail.Lines is unbuffered and
-				// sendLine has no Dying() case, so a line in flight blocks the tailer
-				// goroutine until something receives it - and Stop() waits for that
-				// goroutine, so it would wedge both permanently. Draining until Lines
-				// closes unblocks the tailer and keeps the lines it had already read.
-				t.Kill(nil)
-				for line := range t.Lines {
-					dispatchLine(line, aggregator, file, outputs)
-				}
-
-				// Anything still assembling was cut short by the teardown rather than
-				// by its own delimiter, so it must not look like a complete record.
-				flushPartialAndDispatch(aggregator, file, outputs)
-
-				break Processing
-			case <-legacyRecycleTick(aggregator):
-				// Non-aggregating tails keep the original deadline exactly: it is
-				// re-armed on every line, so it only fires after an hour of silence
-				// rather than hourly, and that silence is what makes this t.Stop()
-				// safe. tail.Lines is unbuffered and sendLine blocks on it with no
-				// Dying() case, while Stop() waits for the tailer goroutine, so
-				// stopping with a line in flight would wedge both permanently.
-				t.Stop()
-
-				break Processing
+				continue
 			}
-		}
 
-		if flushTicker != nil {
-			flushTicker.Stop()
-		}
-
-		if reopen {
-			time.Sleep(tailRetryInterval)
+			dispatchLine(line, aggregators.forSource(line.Source), file, outputs)
+		case tick := <-flushTick:
+			aggregators.idleFlush(tick, file, outputs)
 		}
 	}
 }
 
-// legacyRecycleTick - the recycle deadline for a tail with no aggregator, armed
-// fresh on every pass of the select as it always was. An aggregating tail gets nil,
-// which parks the case forever: it carries its own absolute deadline instead.
-func legacyRecycleTick(aggregator *multilineAggregator) <-chan time.Time {
-	if aggregator != nil {
+// abortInput - shutdown ran out of time for inputs with this one still
+// delivering. Stop abandons whatever the tailer has not handed over; anything
+// still assembling is dispatched into the abort, which drops and counts it.
+func abortInput(t *tailer, aggregators *sourceAggregators, file FlingInFile, outputs *router) {
+	t.Stop()
+	aggregators.retireAll(file, outputs)
+	log.WithFields(log.Fields{"path": file.Path}).Warn("Input aborted by the shutdown deadline; lines not yet read are lost")
+}
+
+// isClosed reports whether c has been closed
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
+// sourceAggregators - one multiline aggregator per file a tail is reading. After
+// a rotation the tailer reads the old and new files side by side, and their lines
+// interleave; a shared aggregator would splice one file's lines into the other's
+// records. Nil when the input has no multiline config, and every method is a
+// no-op on nil.
+type sourceAggregators struct {
+	config        FlingMultiline
+	path          string
+	flushInterval time.Duration
+	bySource      map[int]*multilineAggregator
+}
+
+func newSourceAggregators(file FlingInFile) *sourceAggregators {
+	if file.Multiline == nil {
 		return nil
 	}
 
-	return time.After(tailRecycleInterval)
+	// Built once up front so a bad config fails here, and to learn the flush
+	// interval, which every aggregator from this config shares.
+	probe, err := newMultilineAggregator(*file.Multiline)
+	if err != nil {
+		//Config is validated at startup, so reaching this means a bug
+		log.WithFields(log.Fields{
+			"path":  file.Path,
+			"error": err,
+		}).Fatal("Couldn't build multiline aggregator")
+	}
+
+	return &sourceAggregators{
+		config:        *file.Multiline,
+		path:          file.Path,
+		flushInterval: probe.flushInterval(),
+		bySource:      map[int]*multilineAggregator{},
+	}
+}
+
+// forSource - the aggregator for one file, created on its first line
+func (s *sourceAggregators) forSource(source int) *multilineAggregator {
+	if s == nil {
+		return nil
+	}
+
+	if aggregator, ok := s.bySource[source]; ok {
+		return aggregator
+	}
+
+	aggregator, err := newMultilineAggregator(s.config)
+	if err != nil {
+		log.WithFields(log.Fields{
+			"path":  s.path,
+			"error": err,
+		}).Fatal("Couldn't build multiline aggregator")
+	}
+	s.bySource[source] = aggregator
+
+	return aggregator
+}
+
+func (s *sourceAggregators) idleFlush(tick time.Time, file FlingInFile, outputs *router) {
+	if s == nil {
+		return
+	}
+
+	for _, aggregator := range s.bySource {
+		if event, ok := aggregator.idleFlush(tick); ok {
+			dispatchEvent(event, file, outputs)
+		}
+	}
+}
+
+func (s *sourceAggregators) retire(source int, file FlingInFile, outputs *router) {
+	if s == nil {
+		return
+	}
+
+	if aggregator, ok := s.bySource[source]; ok {
+		flushPartialAndDispatch(aggregator, file, outputs)
+		delete(s.bySource, source)
+	}
+}
+
+func (s *sourceAggregators) retireAll(file FlingInFile, outputs *router) {
+	if s == nil {
+		return
+	}
+
+	for source := range s.bySource {
+		s.retire(source, file, outputs)
+	}
 }
 
 // dispatchLine - feed one physical line through the aggregator, if there is one,
 // and dispatch whatever records completed
-func dispatchLine(line *tail.Line, aggregator *multilineAggregator, file FlingInFile, outputs map[string]interface{}) {
+func dispatchLine(line *tailLine, aggregator *multilineAggregator, file FlingInFile, outputs *router) {
 	if aggregator == nil {
 		// A zero Lines omits the multiline field entirely, so events from
 		// non-multiline sources are byte-identical to before.
-		dispatchEvent(aggregatedEvent{Text: line.Text, Time: line.Time}, file, outputs)
+		dispatchEvent(aggregatedEvent{Text: line.Text, Time: line.Time, LineTruncated: line.Truncated}, file, outputs)
 
 		return
 	}
 
-	for _, event := range aggregator.add(line.Text, line.Time) {
+	for _, event := range aggregator.addLine(line.Text, line.Time, line.Truncated) {
 		dispatchEvent(event, file, outputs)
 	}
 }
 
-// flushPartialAndDispatch - emit a record cut short by a tail teardown, if one was
-// still assembling
-func flushPartialAndDispatch(aggregator *multilineAggregator, file FlingInFile, outputs map[string]interface{}) {
+// flushPartialAndDispatch - emit a record cut short by shutdown or by its file
+// finishing a drain, if one was still assembling
+func flushPartialAndDispatch(aggregator *multilineAggregator, file FlingInFile, outputs *router) {
 	if aggregator == nil {
 		return
 	}
@@ -757,6 +1160,8 @@ type aggregatedEvent struct {
 	// can be both when a lone oversized line is also the tail of a record an
 	// earlier limit cut.
 	Oversized bool
+	// LineTruncated marks an event holding a line the tailer cut at its cap.
+	LineTruncated bool
 	// Lines is how many physical lines were joined. Emitted as
 	// fling.multiline.line_count so a mis-tuned pattern is visible downstream:
 	// all-1 means the pattern never matched, values pinned at MaxLines mean it is
@@ -787,6 +1192,9 @@ type multilineAggregator struct {
 	// line, which cuts nothing. Independent of truncated and draining: a lone
 	// oversized line can equally be the tail of a record cut earlier.
 	oversized bool
+	// lineTruncated is set when the chunk being assembled holds a line the
+	// tailer cut at its cap.
+	lineTruncated bool
 	// draining is set when a limit cut a record short. The lines that follow are
 	// the tail of that record rather than records of their own, so they keep being
 	// assembled - into further chunks, each still flagged truncated - until a start
@@ -859,10 +1267,26 @@ func newMultilineAggregator(config FlingMultiline) (*multilineAggregator, error)
 	}, nil
 }
 
-// add feeds one physical line in and returns whatever records that completed. A
-// single line can close the buffered record and open the next one, so more than
-// one event can come back at once.
+// add feeds one whole physical line in; see addLine.
 func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedEvent {
+	return a.addLine(text, lineTime, false)
+}
+
+// addLine feeds one physical line in and returns whatever records that
+// completed. A single line can close the buffered record and open the next one,
+// so more than one event can come back at once.
+//
+// truncated says the tailer cut the line at its cap. The event that ends up
+// holding it is flagged line_truncated. Its discarded end is unknown, so a
+// condition_pattern match on its prefix is no evidence either way: a cut line
+// makes no condition-based boundary decision - it neither ends the buffered
+// record before itself (halt_before, continue_through) nor closes a record
+// with itself (halt_with, continue_past). start_pattern, matched on the kept
+// prefix, still opens a record when nothing is buffered. Otherwise the line
+// joins the current record and always takes the limit path - with the cap
+// equal to MaxBytes it is at the record limit by construction - so the usual
+// drain carries the rest of the record.
+func (a *multilineAggregator) addLine(text string, lineTime time.Time, truncated bool) []aggregatedEvent {
 	events := make([]aggregatedEvent, 0, 2)
 
 	// halt_before ends the record *before* the matching line is consumed. That
@@ -874,7 +1298,7 @@ func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedE
 	// record. Requiring one left the drain that limit started running straight
 	// across the boundary, flagging the clean record that follows.
 	opensNext := false
-	if a.mode == multilineModeHaltBefore && a.cond.MatchString(text) {
+	if !truncated && a.mode == multilineModeHaltBefore && a.cond.MatchString(text) {
 		if len(a.buf) > 0 {
 			events = append(events, a.take())
 		}
@@ -882,7 +1306,7 @@ func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedE
 		opensNext = true
 	}
 
-	if len(a.buf) > 0 && !a.continues(text) {
+	if !truncated && len(a.buf) > 0 && !a.continues(text) {
 		events = append(events, a.take())
 	}
 
@@ -891,7 +1315,7 @@ func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedE
 	if len(a.buf) == 0 && !opensNext && !startsRecord && !a.draining {
 		// Either fling attached part-way through a record, or the pattern does not
 		// fit this content. Emit the line on its own - never drop it.
-		return append(events, aggregatedEvent{Text: text, Time: lineTime, Lines: 1})
+		return append(events, aggregatedEvent{Text: text, Time: lineTime, Lines: 1, LineTruncated: truncated})
 	}
 
 	if len(a.buf) == 0 && (startsRecord || opensNext) {
@@ -899,12 +1323,13 @@ func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedE
 		a.draining = false
 	}
 
-	a.appendLine(text, lineTime)
+	a.appendLine(text, lineTime, truncated)
 
 	// Evaluated first and short circuited, so a record closed by its own delimiter
-	// never consults the limits and never starts a drain.
-	closed := a.closesRecord(text)
-	limitFired := !closed && a.overLimit()
+	// never consults the limits and never starts a drain. A cut line closes
+	// nothing and always meets the limit.
+	closed := !truncated && a.closesRecord(text)
+	limitFired := !closed && a.overLimit(truncated)
 
 	if closed || limitFired {
 		events = append(events, a.take())
@@ -959,7 +1384,11 @@ func (a *multilineAggregator) closesRecord(text string) bool {
 	}
 }
 
-func (a *multilineAggregator) appendLine(text string, lineTime time.Time) {
+func (a *multilineAggregator) appendLine(text string, lineTime time.Time, truncated bool) {
+	if truncated {
+		a.lineTruncated = true
+	}
+
 	if len(a.buf) == 0 {
 		a.firstTime = lineTime
 	} else {
@@ -969,22 +1398,30 @@ func (a *multilineAggregator) appendLine(text string, lineTime time.Time) {
 	a.buf = append(a.buf, text)
 	a.bytes += len(text)
 	a.lastAppend = lineTime
-	a.lastMatchedCond = a.cond.MatchString(text)
+	// A cut line's prefix says nothing about its end; its record is cut at the
+	// limit anyway, which resets this.
+	a.lastMatchedCond = !truncated && a.cond.MatchString(text)
 }
 
 // overLimit reports whether the buffered record has hit MaxLines or MaxBytes, and
 // records which kind of limit fired. The caller starts the drain; doing it here
 // would flag the chunk being taken as the tail of itself.
-func (a *multilineAggregator) overLimit() bool {
-	if len(a.buf) < a.maxLines && a.bytes < a.maxBytes {
+//
+// lineCut says the line just added was cut at the tailer's cap. That cap is
+// MaxBytes, so such a line meets the byte limit anyway; it is forced here so the
+// rule does not hang on the two numbers agreeing.
+func (a *multilineAggregator) overLimit(lineCut bool) bool {
+	if !lineCut && len(a.buf) < a.maxLines && a.bytes < a.maxBytes {
 		return false
 	}
 
 	// A lone line that met MaxBytes by itself was not cut short - it arrived whole
 	// and is merely bigger than the ceiling. Calling that truncated is the inverse
 	// of the mistake the flag exists to prevent, so it gets its own flag. A
-	// MaxLines of 1 genuinely does cut every record, so it stays truncated.
-	if len(a.buf) == 1 && a.bytes >= a.maxBytes && a.maxLines > 1 {
+	// MaxLines of 1 genuinely does cut every record, so it stays truncated, and
+	// so does a line the tailer cut: its end is gone, so it is never merely
+	// oversized.
+	if !lineCut && len(a.buf) == 1 && a.bytes >= a.maxBytes && a.maxLines > 1 {
 		a.oversized = true
 	} else {
 		a.truncated = true
@@ -1000,12 +1437,14 @@ func (a *multilineAggregator) take() aggregatedEvent {
 		Time: a.firstTime,
 		// A drain chunk is the tail of a record a limit already cut, so it belongs
 		// to a truncated record even when nothing cut this chunk itself.
-		Truncated: a.truncated || a.draining,
-		Oversized: a.oversized,
-		Lines:     len(a.buf),
+		Truncated:     a.truncated || a.draining,
+		Oversized:     a.oversized,
+		LineTruncated: a.lineTruncated,
+		Lines:         len(a.buf),
 	}
 
 	a.buf = nil
+	a.lineTruncated = false
 	a.bytes = 0
 	a.truncated = false
 	a.oversized = false
@@ -1050,8 +1489,9 @@ func (a *multilineAggregator) idleFlush(now time.Time) (aggregatedEvent, bool) {
 }
 
 // flushPartial emits the buffered record because something other than its own
-// delimiter cut it short - currently a tail teardown. Marked truncated so a
-// severed record is never mistaken for a complete one.
+// delimiter cut it short - shutdown, or a rotated file finishing its drain
+// mid-record. Marked truncated so a severed record is never mistaken for a
+// complete one.
 func (a *multilineAggregator) flushPartial() (aggregatedEvent, bool) {
 	event, ok := a.flush()
 	if ok {
@@ -1114,7 +1554,7 @@ func appendLogFlag(existing interface{}, flag string) []string {
 
 // dispatchEvent - turn one assembled record into a FlingEvent and hand it to the
 // outputs the input is wired to
-func dispatchEvent(event aggregatedEvent, file FlingInFile, outputs map[string]interface{}) {
+func dispatchEvent(event aggregatedEvent, file FlingInFile, outputs *router) {
 	var logEntry map[string]interface{}
 
 	log.WithFields(log.Fields{
@@ -1122,7 +1562,9 @@ func dispatchEvent(event aggregatedEvent, file FlingInFile, outputs map[string]i
 		"line": event.Text,
 	}).Debug("Processing log line")
 
-	if file.IsJSON {
+	// A line cut at the cap has lost its end, so as JSON it cannot parse. Ship the
+	// raw text as a minimal event, flagged, rather than dropping it.
+	if file.IsJSON && !event.LineTruncated {
 		unmarshalErr := json.Unmarshal([]byte(event.Text), &logEntry)
 		if unmarshalErr != nil {
 			log.WithFields(log.Fields{
@@ -1152,6 +1594,9 @@ func dispatchEvent(event aggregatedEvent, file FlingInFile, outputs map[string]i
 	if event.Oversized {
 		setLogFlag(logEntry, multilineOversizedFlag)
 	}
+	if event.LineTruncated {
+		setLogFlag(logEntry, lineTruncatedFlag)
+	}
 
 	// Only set when aggregating. Makes a mis-tuned pattern diagnosable from the
 	// index itself: every record at 1 means the pattern never matched, records
@@ -1178,16 +1623,18 @@ func handleInjections(logEntry *map[string]interface{}, injections []FlingInject
 	}
 }
 
-func dispatchEntry(event FlingEvent, outputs []string, channels map[string]interface{}) {
+// dispatchEntry - hand event to each named output, waiting on a full one until
+// shutdown aborts the input
+func dispatchEntry(event FlingEvent, outputs []string, r *router) {
 	for _, output := range outputs {
-		ch, ok := channels[output].(chan FlingEvent)
+		ch, ok := r.channels[output].(chan FlingEvent)
 		if !ok {
 			log.WithFields(log.Fields{
 				"output": output,
 			}).Error("File references unknown output; dropping event")
 			continue
 		}
-		ch <- event
+		r.send(ch, event)
 	}
 }
 
@@ -1270,4 +1717,20 @@ func timestampFor(lineTime time.Time) string {
 	}
 
 	return lineTime.UTC().Format(time.RFC3339Nano)
+}
+
+// lineCapFor - the tailer's line cap for an input. A multiline input's cap is its
+// record limit, so a line cut at the cap always meets max_bytes and the existing
+// drain takes over the rest of that record; there is never a second limit that
+// could disagree with the first. Other inputs use max_line_bytes, and zero means
+// the tailer's default.
+func lineCapFor(file FlingInFile) int {
+	if file.Multiline != nil {
+		if file.Multiline.MaxBytes > 0 {
+			return file.Multiline.MaxBytes
+		}
+		return defaultMultilineMaxBytes
+	}
+
+	return file.MaxLineBytes
 }

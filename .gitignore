@@ -22,3 +22,6 @@ main
 /fling
 
 test.json
+
+# Agent worktrees
+.claude/worktrees/

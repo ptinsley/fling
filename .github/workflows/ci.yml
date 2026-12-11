@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Read-only token: CI only builds and tests. Pull requests from forks run here
+# too, so nothing in this workflow should need write access or secrets.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # Self-hosted. This repo is public and a fork's pull request runs this
+    # workflow with the fork's code, so outside contributors' runs must be
+    # approved before they start (repo Settings > Actions > General).
+    # The runner needs a C toolchain for -race; the setup steps below
+    # provide Go, the JRE and the Pub/Sub emulator.
+    runs-on: self-hosted
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # The Pub/Sub emulator is a Java program. The integration tests never
+      # skip, so a missing JRE or emulator fails the run rather than passing it.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          install_components: pubsub-emulator
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt -w:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: go test
+        # The tailer stress test runs 6 random scenarios by default; CI runs
+        # many more, each run from a fresh seed, which the log prints so a
+        # failure can be replayed with FLING_STRESS_SEED.
+        env:
+          FLING_STRESS_SCENARIOS: "50"
+        run: go test -race -count=1 -timeout 30m ./...

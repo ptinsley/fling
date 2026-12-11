@@ -9,7 +9,7 @@ It was built for environments where applications running in containers cannot or
 Download a binary from [GitHub Releases](https://github.com/ptinsley/fling/releases), or install from source:
 
 ```bash
-go install github.com/ptinsley/fling@latest
+go install github.com/ptinsley/fling/v2@latest
 ```
 
 ## Authentication
@@ -23,15 +23,83 @@ Fling supports two methods for authenticating to Google Cloud Pub/Sub:
 ## Usage
 
 ```
-fling -c <config.json> [-d] [-i] [--version]
+fling -c <config.json> [-d] [--shutdown-timeout=10s] [--version]
 ```
 
 | Flag | Description |
 |------|-------------|
 | `-c`, `--config` | **(required)** Path to JSON configuration file |
 | `-d`, `--debug` | Enable debug logging |
-| `-i`, `--inotify` | Use inotify for file monitoring (instead of polling) |
+| `-i`, `--inotify` | Deprecated and ignored; files are always polled (see [File rotation](#file-rotation)) |
+| `--shutdown-timeout` | How long to spend shipping what is already written after SIGTERM or SIGINT (default `10s`); see [Shutdown](#shutdown) |
 | `--version` | Print version and exit |
+
+## File rotation
+
+fling polls each tailed file every 250 ms. When the file at the path is renamed or deleted
+(size-based rotation such as `app.log` → `app.log.0`, or fling's own
+`rotations`), fling follows the new file from its start and keeps reading the old one
+alongside it until the old one has been quiet for 5 minutes. Writers that have not reopened
+yet keep appending to the old file: forked processes reopen on their own schedule, and after
+fling's own rotation an application that only reopens its logs when it restarts writes to
+`<file>.old` until then. Lines from the two files can interleave; `multiline` assembles each
+file's records separately. A file truncated in place (`copytruncate`) is read again from the start.
+
+A glob such as `app.log*` matches every name a file is rotated through. Each file is read
+once, by whichever of the glob's tails opened it first, and once that tail has finished with
+it the glob never reads it again under any name. A glob recognises a file it shipped by its
+inode plus its first bytes (up to 1 KiB) and its size when it finished: a file with the same
+inode but different content at the start, or smaller than the shipped file was, as when the
+filesystem reuses a deleted file's inode number, is a new file and is read from the start. A
+file deleted before it was finished is not remembered. Each glob
+remembers up to 65,536 finished files (about 10 MiB); past that the oldest is forgotten, with
+a warning, and replays if it is renamed to another name the glob matches.
+
+Lines can still be lost in these cases:
+
+- **`copytruncate` regrowth.** If the file is truncated and grows back past where fling had
+  read within one poll, it looks like an append and the start of the new content is skipped.
+  Prefer rename rotation.
+- **A rotated file written to after 5 minutes of quiet.** A writer that is silent that long
+  after the rotation and then writes to the old file is not seen.
+- **Appends to a file a glob has already shipped.** Once a rotated file's drain has ended, lines
+  appended to it are not shipped, even if logrotate later moves it to another name the glob
+  matches: the glob does not tail a file it has shipped again.
+- **A recycled inode that looks like the shipped file.** If the filesystem gives a shipped
+  file's inode number to a new file that starts with the same bytes (a fixed header: a
+  banner, CSV headers, W3C `#Fields`) and is already at least as large as the shipped file
+  when the glob first checks it, it is mistaken for the shipped file and not read. This is
+  most likely when the shipped file held little more than its header, for example a rotated
+  file from a quiet period.
+- **Many rotations during a long output outage.** A rotated file stays open until it has
+  been read to the end, and during an outage nothing is read. If enough rotations happen
+  before outputs recover to exhaust fling's open-file limit, files rotated in after that
+  cannot be opened and are missed.
+
+## Shutdown
+
+On SIGTERM or SIGINT, fling ships what was written before the signal and then exits: every
+tailed file, including rotated files still draining, is read up to where it stood when the
+signal arrived; records still assembling are flushed, flagged `multiline_truncated`; each
+output drains its queue; and the Pub/Sub client sends its last batch. fling then exits 0.
+
+It exits 1 instead, logging what was lost, if:
+
+- **inputs are still reading** when `--shutdown-timeout` minus a short output grace period
+  (a quarter of the timeout, at most 2 s) runs out. They are aborted, and the outputs still
+  get the grace period to flush what is already queued;
+- **outputs have not flushed** by `--shutdown-timeout`. During a Pub/Sub outage publishing
+  retries indefinitely, so a shutdown then always runs to the timeout;
+- **a publish failed** during the drain, for example because the topic was deleted.
+
+A second signal exits immediately.
+
+Lines written while fling is not running are not shipped: a tail-mode input
+(`read_from_beginning: false`) starts at the end of the file.
+
+**Check your supervisor's grace period.** Kubernetes waits `terminationGracePeriodSeconds`
+(default 30 s) before SIGKILL. s6-overlay waits `S6_KILL_GRACETIME`, which defaults to only
+3000 ms, so under s6 a large backlog can be cut off whatever `--shutdown-timeout` says.
 
 ## Configuration Reference
 
@@ -49,6 +117,34 @@ Fling is configured with a JSON file. The top-level structure has three sections
 | `outputs` | []string | List of output names to send lines to |
 | `injections` | []object | Fields to inject into every log line (see below) |
 | `multiline` | object | Join records that span several lines into one event (see [Multi-line Records](#multi-line-records)). Omit for one-event-per-line. |
+| `max_line_bytes` | int | Longest line shipped whole (default and maximum 983040, 960 KiB, sized so an ordinary line fits a default 1 MiB NATS message). Not allowed with `multiline`, whose `max_bytes` is the line limit for that input. See [Long lines](#long-lines). |
+
+### Long lines
+
+A line longer than the input's limit is cut: its first `max_line_bytes` bytes (or `max_bytes`
+for a `multiline` input) ship as one event flagged `"log.flags": ["line_truncated"]`, and the
+rest of that line, up to its newline, is discarded rather than shipped as further events.
+fling never buffers more than the limit for a line, however long it runs.
+
+On an `is_json` input a cut line is not parsed, since its end is missing; it ships as a
+minimal event instead: `message` holds the raw cut-off text, alongside the flag, `@timestamp`,
+`fling.source` and the input's injections.
+
+The limit defaults to 960 KiB, and that is also the most either setting accepts: a larger value
+fails at startup. It bounds the raw line, and is sized so that an ordinary line, wrapped in its
+event, fits a default 1 MiB NATS message with 64 KiB to spare (and it is a tenth of Pub/Sub's
+10 MB limit). It is not a guarantee on the encoded event: JSON escaping can make the encoded
+text larger than the raw line (a `"`, `\` or control character grows), and a multiline record
+can exceed `max_bytes` by the line that crossed it. An output with a hard size limit still
+checks the encoded event itself.
+
+On a `multiline` input the limit is `max_bytes`, so a cut line always fills its record: the
+record carrying it is flagged `line_truncated`, and the continuation lines after it arrive as
+`multiline_truncated` chunks, as for any record cut at a limit. Patterns are matched against
+the kept prefix of a cut line, the only part fling has. A `start_pattern` match there still
+opens a record, but since the line's real end is unknown, `condition_pattern` decides nothing
+for it: a cut line never ends the record before it, never closes a record itself, and joins
+whatever record is being assembled.
 
 ### injections[]
 
@@ -77,7 +173,7 @@ Lines are joined with `\n` and the event is timestamped from its **first** line.
 | `mode` | string | **(required)** One of the four modes below |
 | `timeout_ms` | int | **(required)** Emit a record after this long without a new line. Without it, the last record of an idle file would never ship |
 | `max_lines` | int | Force-emit after this many lines (default: 500) |
-| `max_bytes` | int | Force-emit at this size (default: 262144) |
+| `max_bytes` | int | Force-emit at this size, and the line limit for the input (default: 262144; at most 983040, 960 KiB, as for `max_line_bytes`; see [Long lines](#long-lines)) |
 
 Modes match [Vector's file source](https://vector.dev/docs/reference/configuration/sources/file/),
 so a pattern can move between the two without reinterpretation:
@@ -101,8 +197,8 @@ Four guarantees worth relying on:
   match — which happens routinely, since fling seeks to the end of a file and so starts
   mid-record — is emitted on its own. A pattern that matches nothing therefore degrades to
   exactly the old one-event-per-line behaviour rather than losing data.
-- **A cut-short record is always marked.** Hitting `max_lines`/`max_bytes`, or having the
-  tail torn down mid-record, adds `"log.flags": ["multiline_truncated"]`. Once a limit has
+- **A cut-short record is always marked.** Hitting `max_lines`/`max_bytes`, or shutdown or a
+  rotated file finishing its drain mid-record, adds `"log.flags": ["multiline_truncated"]`. Once a limit has
   cut a record, the lines that follow are its tail rather than records of their own, so they
   keep being assembled — into further chunks that stay flagged — until that record ends. It
   ends four ways, and all four end the run of flagged chunks: its own delimiter arrives
@@ -112,9 +208,11 @@ Four guarantees worth relying on:
   running out of continuation lines is how a record legitimately ends, but it *is* marked
   under `halt_with` (the terminator never arrived) and `continue_past` (the line the last
   marker promised never arrived).
-- **A record that is merely too big is marked differently.** A single physical line that meets
-  `max_bytes` on its own arrives whole — nothing was cut from it — so it carries
-  `"log.flags": ["multiline_oversized_line"]` instead of `multiline_truncated`. Anything
+- **A record that is merely too big is marked differently.** A single whole physical line that
+  meets `max_bytes` on its own carries `"log.flags": ["multiline_oversized_line"]` instead of
+  `multiline_truncated`. A line that was longer and had to be cut to fit (see
+  [Long lines](#long-lines)) lost its end, so it is not merely oversized: it carries
+  `multiline_truncated` and `line_truncated`. Anything
   stitched onto it afterwards *was* cut, and is flagged `multiline_truncated` as usual. The two
   are independent rather than exclusive: a lone oversized line that is itself the tail of a
   record an earlier limit cut carries both, because both are true of it. Alert on
@@ -129,9 +227,8 @@ Bad patterns fail at startup, not per line: every regex is compiled when the con
 
 `max_bytes` is advisory — it counts the joined record exactly, but the limit is only checked
 after a line is appended, so a record can overshoot by the line that crossed it. A single line
-longer than `max_bytes` is never split: it ships whole, flagged `multiline_oversized_line`.
-`max_bytes` exists to bound a runaway *record* well below Pub/Sub's 10 MB message limit, not to
-size events precisely, and it cannot bound one enormous line.
+longer than `max_bytes` is cut at `max_bytes` (see [Long lines](#long-lines)), so no event
+holds more than `max_bytes` of one line.
 
 **Size it against whatever consumes the topic, not against Pub/Sub.** If your consumer
 enforces its own ceiling, `max_bytes` must sit below it with headroom, because that ceiling
@@ -155,7 +252,7 @@ carrying `log.flags`, whereas a rejected one is usually just gone.
 ```json
 {
     "path": "/var/log/mysql/error.log",
-    "outputs": ["k8s2elk"],
+    "outputs": ["elk"],
     "multiline": {
         "start_pattern": "^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}",
         "mode": "halt_before",
@@ -180,7 +277,7 @@ Every record here spans several lines, so without assembly the log is unusable.
 ```json
 {
     "path": "/var/log/mysql/slow.log",
-    "outputs": ["k8s2elk"],
+    "outputs": ["elk"],
     "multiline": {
         "start_pattern": "^# User@Host:",
         "mode": "halt_before",
@@ -203,8 +300,8 @@ which is what matters for parsing. The header lines MySQL writes at startup (`Tc
 
 ```json
 {
-    "path": "/webapp/log/nginx/error.log",
-    "outputs": ["k8s2elk"],
+    "path": "/app/log/nginx/error.log",
+    "outputs": ["elk"],
     "multiline": {
         "start_pattern": "^(\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2} |\\[ [EWIDC] \\d{4}-\\d{2}-\\d{2} )",
         "mode": "halt_before",
@@ -220,12 +317,6 @@ what lands in that file varies by application.
 
 #### Known limitations
 
-- **No flush on shutdown.** `main` has no signal handling (see the Todo at the top of
-  `main.go`), so on SIGTERM anything still assembling is lost. The window is bounded by
-  `timeout_ms`, but it overlaps the case you most want captured: a crash record is often
-  mid-assembly exactly when the process is being killed. Keep `timeout_ms` low on sources
-  where this matters. Fixing it properly needs a shutdown path that also drains the output
-  channels, which fling does not have yet.
 - **`is_json` with `multiline`** is allowed — the record is assembled first, then parsed as
   JSON, which covers pretty-printed JSON. But an unparseable result is dropped rather than
   degraded, so a mismatched pattern on a JSON source loses the whole record instead of one
@@ -234,13 +325,10 @@ what lands in that file varies by application.
   `log.flags` key, so the document never carries the same field twice.
 - **Wide globs are unbounded.** Memory is roughly `max_bytes` × number of tailed files. That
   is fine for a specific file, but putting `multiline` on an open-ended glob has no ceiling.
-- **A file that never falls quiet is never recycled.** fling rebuilds each tail hourly to
-  release handles on rotated files. On a `multiline` input the teardown additionally waits for
-  a 5 s lull, because the rebuilt tail seeks to the end and a line written across the teardown
-  would be lost. A file busy enough never to be quiet for 5 s therefore holds its handles for
-  the life of the process. Inputs without `multiline` fare no better — their recycle needs a
-  full hour of silence — so this is not specific to assembly, but it does mean the hourly
-  recycle is best-effort rather than a bound.
+- **Keep `timeout_ms` above the 250 ms poll interval.** fling reads each file every 250 ms
+  when it is idle, so a continuation line written just after a record's first line can arrive
+  up to 250 ms later. A `timeout_ms` below that can flush the record before its continuation
+  is read, splitting it in two. 500 ms or more is safe.
 
 #### Ruby / Java stack traces on a plain-text app log
 
@@ -272,6 +360,16 @@ what lands in that file varies by application.
 | `topic` | string | Pub/Sub topic name |
 | `auth_file` | string | Path to service account JSON key (omit for default credentials) |
 
+Events are published in batches, several in flight at once, so they can reach the topic out
+of file order. Subscribers without message ordering never had an order guarantee anyway; order
+by `@timestamp` downstream. A multi-line record always travels as one message, so its lines
+stay together and in order.
+
+If Pub/Sub is slow or unreachable, publishing retries until it succeeds. Once 1000 messages
+or 64 MB are waiting, fling stops reading new lines until they drain, so a backlog waits in
+the log file instead of in memory. Events Pub/Sub rejects outright (for example, a missing
+topic or a permission error) are logged and dropped.
+
 ### Environment Variables
 
 | Variable | Description |
@@ -285,7 +383,7 @@ Fling can rotate log files on a schedule. Each rotation cycle:
 1. Renames matching files to `<filename>.old`.
 2. Executes `rotate_command` via a shell (`sh -c`).
 
-**Why `rotate_command` exists:** After Fling renames a log file, the application that writes to that file still has the old file descriptor open and will continue writing to the renamed `.old` file. The `rotate_command` is used to signal the application to reopen its log files — typically by sending a SIGHUP or using a service manager command (e.g., `s6-svc -h /var/run/s6/services/nginx`).
+**Why `rotate_command` exists:** After Fling renames a log file, the application that writes to that file still has the old file descriptor open and will continue writing to the renamed `.old` file. The `rotate_command` is used to signal the application to reopen its log files — typically by sending it a signal or using its own reopen command (e.g., `nginx -s reopen`).
 
 **Thundering herd prevention:** When many Fling instances rotate simultaneously, the downstream applications may all restart at once. To avoid this, Fling adds a random offset (0 to `ROTATE_WINDOW` seconds, default 600) to each `rotate_interval`. Set `ROTATE_WINDOW` to tune the spread, or set it to a small value (e.g., `1`) to effectively disable randomization.
 
@@ -296,9 +394,9 @@ Fling can rotate log files on a schedule. Each rotation cycle:
     "input": {
         "files": [
             {
-                "path": "/webapp/log/production.log",
+                "path": "/app/log/production.log",
                 "outputs": [
-                    "k8s2elk"
+                    "elk"
                 ],
                 "injections": [
                     {
@@ -316,11 +414,11 @@ Fling can rotate log files on a schedule. Each rotation cycle:
                 ]
             },
             {
-                "path": "/webapp/log/nginx/access.jlog",
+                "path": "/app/log/nginx/access.json.log",
                 "is_json": true,
                 "outputs": [
-                    "k8s2bq",
-                    "k8s2elk"
+                    "bigquery",
+                    "elk"
                 ],
                 "injections": [
                     {
@@ -342,24 +440,24 @@ Fling can rotate log files on a schedule. Each rotation cycle:
     "rotations": [
         {
             "files": [
-                "/webapp/logs/nginx/access.jlog",
-                "/webapp/logs/nginx/error.log"
+                "/app/log/nginx/access.json.log",
+                "/app/log/nginx/error.log"
             ],
-            "rotate_command": "s6-svc -h /var/run/s6/services/nginx",
+            "rotate_command": "nginx -s reopen",
             "rotate_interval": 300
         }
     ],
     "output": {
         "pubsub": [
             {
-                "name": "k8s2elk",
+                "name": "elk",
                 "project": "project",
-                "topic": "fling-k8s"
+                "topic": "fling-logs"
             },
             {
-                "name": "k8s2bq",
+                "name": "bigquery",
                 "project": "project",
-                "topic": "fling-k8s-bqonly"
+                "topic": "fling-logs-bigquery"
             }
         ]
     }
