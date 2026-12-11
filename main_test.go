@@ -2115,3 +2115,25 @@ func TestMultilineTruncatedLineDoesNotEndContinueThrough(t *testing.T) {
 		t.Errorf("next record is flagged (%+v); it starts clean", events[2])
 	}
 }
+
+// A cut line that is its record's only line was cut - its end is gone - so the
+// record is truncated, not merely oversized: oversized says nothing was cut.
+func TestMultilineTruncatedLoneLineIsTruncatedNotOversized(t *testing.T) {
+	a := mustAggregator(t, FlingMultiline{
+		StartPattern: `^START`,
+		Mode:         multilineModeHaltBefore,
+		TimeoutMS:    1000,
+		MaxBytes:     16,
+	})
+
+	events := a.addLine(`START 0123456789`, baseTime, true)
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1: %+v", len(events), events)
+	}
+	if !events[0].Truncated || !events[0].LineTruncated {
+		t.Errorf("cut lone line: Truncated=%v LineTruncated=%v, want both", events[0].Truncated, events[0].LineTruncated)
+	}
+	if events[0].Oversized {
+		t.Error("cut lone line flagged oversized, which says nothing was cut")
+	}
+}

@@ -192,10 +192,11 @@ Four guarantees worth relying on:
   running out of continuation lines is how a record legitimately ends, but it *is* marked
   under `halt_with` (the terminator never arrived) and `continue_past` (the line the last
   marker promised never arrived).
-- **A record that is merely too big is marked differently.** A single physical line that meets
-  `max_bytes` on its own carries `"log.flags": ["multiline_oversized_line"]` instead of
-  `multiline_truncated`, plus `line_truncated` if the line was longer and had to be cut to fit
-  (see [Long lines](#long-lines)). Anything
+- **A record that is merely too big is marked differently.** A single whole physical line that
+  meets `max_bytes` on its own carries `"log.flags": ["multiline_oversized_line"]` instead of
+  `multiline_truncated`. A line that was longer and had to be cut to fit (see
+  [Long lines](#long-lines)) lost its end, so it is not merely oversized: it carries
+  `multiline_truncated` and `line_truncated`. Anything
   stitched onto it afterwards *was* cut, and is flagged `multiline_truncated` as usual. The two
   are independent rather than exclusive: a lone oversized line that is itself the tail of a
   record an earlier limit cut carries both, because both are true of it. Alert on

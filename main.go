@@ -1410,8 +1410,10 @@ func (a *multilineAggregator) overLimit(lineCut bool) bool {
 	// A lone line that met MaxBytes by itself was not cut short - it arrived whole
 	// and is merely bigger than the ceiling. Calling that truncated is the inverse
 	// of the mistake the flag exists to prevent, so it gets its own flag. A
-	// MaxLines of 1 genuinely does cut every record, so it stays truncated.
-	if len(a.buf) == 1 && a.bytes >= a.maxBytes && a.maxLines > 1 {
+	// MaxLines of 1 genuinely does cut every record, so it stays truncated, and
+	// so does a line the tailer cut: its end is gone, so it is never merely
+	// oversized.
+	if !lineCut && len(a.buf) == 1 && a.bytes >= a.maxBytes && a.maxLines > 1 {
 		a.oversized = true
 	} else {
 		a.truncated = true
