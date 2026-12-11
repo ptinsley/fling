@@ -1341,17 +1341,8 @@ func TestTailerRefusesANamedPipeWithoutBlocking(t *testing.T) {
 
 	logs := recordLogs(t, path)
 	tl := startTailer(path, true, testPollInterval, testDrainWindow)
-	t.Cleanup(func() {
-		// If the open did block, give it a writer so the tailer can exit.
-		go func() {
-			if w, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
-				w.Close()
-			}
-		}()
-		tl.Stop()
-	})
 
-	logs.waitFor(t, "Couldn't open file to tail", 1)
+	logs.waitFor(t, notRegularMessage, 1)
 	stopped := make(chan struct{})
 	go func() {
 		tl.Stop()
@@ -1360,10 +1351,139 @@ func TestTailerRefusesANamedPipeWithoutBlocking(t *testing.T) {
 	select {
 	case <-stopped:
 	case <-time.After(testLineTimeout):
+		// The open blocked. Unblock it with a writer so the tailer can exit
+		// before the test returns: non-blocking, so the writer itself cannot
+		// hang, and retried until the tailer has gone, so nothing is leaked.
+		for deadline := time.Now().Add(testLineTimeout); time.Now().Before(deadline) && !isClosed(stopped); {
+			if w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				w.Close()
+			}
+			time.Sleep(time.Millisecond)
+		}
 		t.Fatalf("Stop did not return within %s with a FIFO at the path", testLineTimeout)
 	}
-	if n := logs.count("Couldn't open file to tail"); n != 1 {
+	if n := logs.count(notRegularMessage); n != 1 {
 		t.Errorf("refusal logged %d times, want once", n)
+	}
+}
+
+// notRegularMessage - how a tailer reports a path holding something other than
+// a regular file.
+const notRegularMessage = "Path is not a regular file"
+
+// mkfifo makes a named pipe at path.
+func mkfifo(t *testing.T, path string) {
+	t.Helper()
+	if err := syscall.Mkfifo(path, 0644); err != nil {
+		t.Fatalf("could not make a FIFO: %v", err)
+	}
+}
+
+// Refusing a named pipe must not touch it. Opening one for reading, even
+// without blocking, completes the open of a writer waiting for a reader - and
+// closing it again leaves that writer with a pipe whose reader is gone, so its
+// next write fails with EPIPE (or kills it with SIGPIPE). A tailer polling the
+// path did that on every poll. The writer must still be waiting after many
+// polls, and once a real reader comes along it writes without error.
+func TestTailerDoesNotDisturbAWriterWaitingOnANamedPipe(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	mkfifo(t, path)
+
+	type opened struct {
+		err error
+		w   *os.File
+	}
+	writerOpen := make(chan opened, 1)
+	go func() {
+		w, err := os.OpenFile(path, os.O_WRONLY, 0) // blocks until a reader opens
+		writerOpen <- opened{err, w}
+	}()
+
+	sleeps := make(chan struct{}, 100)
+	tl := newTailerState(path, true, testPollInterval, testDrainWindow, nil)
+	tl.asleep = func() {
+		select {
+		case sleeps <- struct{}{}:
+		default:
+		}
+	}
+	tl.start()
+	t.Cleanup(tl.Stop)
+
+	// Each sleep follows an attempt to open the path.
+	for i := 0; i < 5; i++ {
+		waitAsleep(t, sleeps)
+	}
+	select {
+	case got := <-writerOpen:
+		if got.w != nil {
+			got.w.Close()
+		}
+		t.Fatalf("writer's open completed (err %v) with only the tailer looking at the FIFO: the tailer opened it", got.err)
+	default:
+	}
+
+	// Release the writer with a reader of our own, kept open while it writes.
+	reader, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	var got opened
+	select {
+	case got = <-writerOpen:
+	case <-time.After(testLineTimeout):
+		t.Fatalf("writer's open did not complete within %s of a reader opening the FIFO", testLineTimeout)
+	}
+	if got.err != nil {
+		t.Fatalf("writer's open failed: %v", got.err)
+	}
+	defer got.w.Close()
+	if _, err := got.w.WriteString("x\n"); err != nil {
+		t.Errorf("writer's first write failed (%v): the tailer opened and closed the FIFO under it", err)
+	}
+	// The tailer is still polling the path: the writer must keep working.
+	for i := 0; i < 3; i++ {
+		waitAsleep(t, sleeps)
+	}
+	if _, err := got.w.WriteString("y\n"); err != nil {
+		t.Errorf("writer's later write failed (%v) while the tailer polled the FIFO", err)
+	}
+}
+
+// A named pipe at the path is not input waiting to be read: Finish completes
+// rather than waiting for an open that will never succeed.
+func TestTailerFinishCompletesWithANamedPipeAtThePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	mkfifo(t, path)
+
+	logs := recordLogs(t, path)
+	tl := startTestTailer(t, path, true)
+	logs.waitFor(t, notRegularMessage, 1)
+
+	tl.Finish()
+	expectClosed(t, tl)
+}
+
+// The glob watcher does not start a tailer on a named pipe, and does not write
+// the name off either: a regular file later at that name is picked up.
+func TestGlobWatchSkipsANamedPipe(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	mkfifo(t, path)
+
+	watch := newGlobWatch(newFileRegistry())
+	for i := 0; i < 2; i++ {
+		if got := watch.newPaths([]string{path}); len(got) != 0 {
+			t.Fatalf("scan %d started %q on a FIFO, want nothing", i, got)
+		}
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "regular\n")
+	if got := watch.newPaths([]string{path}); len(got) != 1 || got[0] != path {
+		t.Errorf("scan after a regular file replaced the FIFO started %q, want [%s]", got, path)
 	}
 }
 

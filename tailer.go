@@ -507,6 +507,15 @@ func (t *tailer) openCurrent() {
 			t.openErr = msg
 			log.WithFields(log.Fields{"path": t.path}).Info("File at path is already being read under another name, or has shipped; waiting for a new file there")
 		}
+	case errors.Is(err, errNotRegular):
+		// A named pipe, a device, a socket: never input, so nothing is pending
+		// here and a finish need not wait for it. A regular file that replaces
+		// it later was written since startup.
+		t.skipExisting = false
+		if msg := err.Error(); msg != t.openErr {
+			t.openErr = msg
+			log.WithFields(log.Fields{"path": t.path, "error": err}).Warn("Path is not a regular file; not tailing it, waiting for a regular file there")
+		}
 	default:
 		t.openFailed = true
 		if msg := err.Error(); msg != t.openErr {
@@ -520,11 +529,25 @@ func (t *tailer) openCurrent() {
 // pipe, a device, a socket. None of them can be followed like a log.
 var errNotRegular = errors.New("not a regular file")
 
-// openRegular opens path for reading without blocking and refuses anything
-// but a regular file. Opening a named pipe that has no writer blocks in a
-// plain open, where the tailer cannot see Stop; with O_NONBLOCK it returns at
-// once, and the type check turns it away.
+// openRegular opens path for reading and refuses anything but a regular file.
+//
+// The path is statted first and anything else is refused without being
+// opened. Opening a named pipe is not harmless even when it does not block: it
+// completes the open of a writer waiting for a reader, and closing it again
+// leaves that writer with no reader, so its next write fails with EPIPE or
+// kills it with SIGPIPE.
+//
+// Something else can be swapped in between the stat and the open, so the open
+// still does not block - a plain open of a named pipe with no writer would,
+// where the tailer cannot see Stop - and the type is checked again on what was
+// opened.
 func openRegular(path string) (*os.File, os.FileInfo, error) {
+	if info, err := os.Stat(path); err != nil {
+		return nil, nil, err
+	} else if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s: %w (%s)", path, errNotRegular, info.Mode().Type())
+	}
+
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, err
@@ -1049,6 +1072,12 @@ func (w *globWatch) newPaths(paths []string) []string {
 		}
 		info, err := os.Stat(path)
 		if err != nil {
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			// A named pipe, a device: never tailed, and opening one to find
+			// that out disturbs it. Not marked watched, so a regular file
+			// later at this name is picked up.
 			continue
 		}
 		if prev, ok := w.skipped[path]; ok && os.SameFile(prev, info) {
