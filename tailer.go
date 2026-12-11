@@ -558,6 +558,12 @@ var errNotRegular = errors.New("not a regular file")
 // still does not block - a plain open of a named pipe with no writer would,
 // where the tailer cannot see Stop - and the type is checked again on what was
 // opened.
+//
+// That leaves a window, not a guarantee: a named pipe swapped in between the
+// stat and the O_NONBLOCK open is still opened, which can complete a waiting
+// writer's open and then leave it with no reader. What the stat-first check
+// removes is the standing case - a pipe that simply sits at the path is never
+// opened, however many polls see it.
 func openRegular(path string) (*os.File, os.FileInfo, error) {
 	if info, err := os.Stat(path); err != nil {
 		return nil, nil, err
