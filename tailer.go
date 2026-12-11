@@ -3,10 +3,12 @@ package main
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -479,16 +481,45 @@ func (t *tailer) openCurrent() {
 	}
 }
 
-func (t *tailer) open() error {
-	file, err := os.Open(t.path)
+// errNotRegular - the path is something other than a regular file: a named
+// pipe, a device, a socket. None of them can be followed like a log.
+var errNotRegular = errors.New("not a regular file")
+
+// openRegular opens path for reading without blocking and refuses anything
+// but a regular file. Opening a named pipe that has no writer blocks in a
+// plain open, where the tailer cannot see Stop; with O_NONBLOCK it returns at
+// once, and the type check turns it away.
+func openRegular(path string) (*os.File, os.FileInfo, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
 
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+
+		return nil, nil, fmt.Errorf("%s: %w (%s)", path, errNotRegular, info.Mode().Type())
+	}
+
+	// Reads from a regular file never block, so O_NONBLOCK changes nothing
+	// for them today; clear it anyway rather than leave a flag nothing
+	// relies on to surprise whatever reads this handle later.
+	if raw, err := file.SyscallConn(); err == nil {
+		raw.Control(func(fd uintptr) { syscall.SetNonblock(int(fd), false) })
+	}
+
+	return file, info, nil
+}
+
+func (t *tailer) open() error {
+	file, info, err := openRegular(t.path)
+	if err != nil {
 		return err
 	}
 

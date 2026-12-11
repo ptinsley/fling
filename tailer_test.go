@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -959,6 +960,11 @@ func TestFollowedFileFinishedAtItsTarget(t *testing.T) {
 	}
 }
 
+// failingReader fails every read, as a file on a failing disk would.
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, syscall.EIO }
+
 // endlessLines is a reader that never reaches EOF, so a read batch over it
 // ends full rather than at EOF.
 type endlessLines struct{}
@@ -1319,17 +1325,65 @@ func TestNewTailerLineCap(t *testing.T) {
 	}
 }
 
+// A glob can match a named pipe. Opening one with no writer blocks, and a
+// tailer stuck in open cannot see Stop, which would eat shutdown's grace
+// period. The open must not block, and a file that is not a regular file is
+// refused with an error logged once.
+func TestTailerRefusesANamedPipeWithoutBlocking(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	if err := syscall.Mkfifo(path, 0644); err != nil {
+		t.Fatalf("could not make a FIFO: %v", err)
+	}
+
+	logs := recordLogs(t, path)
+	tl := startTailer(path, true, testPollInterval, testDrainWindow)
+	t.Cleanup(func() {
+		// If the open did block, give it a writer so the tailer can exit.
+		go func() {
+			if w, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+				w.Close()
+			}
+		}()
+		tl.Stop()
+	})
+
+	logs.waitFor(t, "Couldn't open file to tail", 1)
+	stopped := make(chan struct{})
+	go func() {
+		tl.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(testLineTimeout):
+		t.Fatalf("Stop did not return within %s with a FIFO at the path", testLineTimeout)
+	}
+	if n := logs.count("Couldn't open file to tail"); n != 1 {
+		t.Errorf("refusal logged %d times, want once", n)
+	}
+}
+
 // A read error is not EOF: until reads succeed again the file may hold lines
-// that have not been read, so Finish must not treat it as done. A directory
-// opens but fails every read, which provokes this portably.
+// that have not been read, so Finish must not treat it as done. A regular file
+// that fails reads is hard to come by portably (a directory used to do, but is
+// now refused at open), so the tailer is handed a real file whose reader fails.
 func TestTailerFinishDoesNotTreatAReadErrorAsEOF(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
-	if err := os.Mkdir(path, 0755); err != nil {
+	writeFile(t, path, "")
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := file.Stat()
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	logs := recordLogs(t, path)
-	tl := startTestTailer(t, path, true)
+	tl := newTailerState(path, true, testPollInterval, testDrainWindow, nil)
+	tl.current = &followedFile{file: file, info: info, reader: bufio.NewReader(failingReader{}), lastRead: time.Now()}
+	tl.start()
+	t.Cleanup(tl.Stop)
 	logs.waitFor(t, "Error reading tailed file", 1)
 
 	tl.Finish()
