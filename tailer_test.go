@@ -1220,8 +1220,8 @@ func TestTailerDeliversALineOfExactlyTheCapWhole(t *testing.T) {
 	expectWhole(t, tl, "after")
 }
 
-// newTailer takes the cap per input; zero or less means the default, which
-// matches multiline's max_bytes default.
+// newTailer takes the cap per input; zero or less means the default, 960 KiB,
+// which leaves room under a 1 MiB NATS payload for the JSON envelope.
 func TestNewTailerLineCap(t *testing.T) {
 	dir := t.TempDir()
 	for _, tc := range []struct{ given, want int }{{0, tailMaxLine}, {-1, tailMaxLine}, {1000, 1000}} {
@@ -1231,8 +1231,8 @@ func TestNewTailerLineCap(t *testing.T) {
 			t.Errorf("newTailer with cap %d: maxLine %d, want %d", tc.given, tl.maxLine, tc.want)
 		}
 	}
-	if tailMaxLine != 256<<10 {
-		t.Errorf("default cap is %d, want 256 KiB to match multiline max_bytes", tailMaxLine)
+	if tailMaxLine != 983040 {
+		t.Errorf("default cap is %d, want 960 KiB (983040)", tailMaxLine)
 	}
 }
 

@@ -50,9 +50,13 @@ const (
 	// newline is read and discarded. Splitting it into several lines instead
 	// would hand on pieces that are each wrong - a JSON event cut in two is two
 	// events no parser accepts - and multiply one runaway line into many
-	// events. It matches multiline's max_bytes default, the size fling already
-	// bounds an assembled record to.
-	tailMaxLine = 256 << 10
+	// events.
+	//
+	// 960 KiB leaves 64 KiB under NATS's default 1 MiB max_payload for the JSON
+	// envelope and escaping. It is a bound on memory and on the obvious case,
+	// not a guarantee: outputs still check the encoded size themselves. An
+	// input can set its own cap through newTailer.
+	tailMaxLine = 960 << 10
 	// tailKeepBuffer - a line buffer grown past this by a long line is released
 	// once the line is delivered, rather than kept for the life of the file.
 	tailKeepBuffer = 64 << 10
