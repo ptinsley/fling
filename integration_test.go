@@ -213,17 +213,42 @@ func (b *safeBuffer) String() string {
 
 // collector accumulates everything published to the subscription, keyed by the
 // injected "generator" field.
+//
+// Each Pub/Sub message is counted once, by its message ID. The subscription is
+// at-least-once: an ack still unflushed when the emulator is frozen, say, has
+// its deadline lapse and the message comes round again under the same ID. That
+// is the test's subscriber, not fling, and every test here asserts on what
+// fling published. A line fling publishes twice is two messages with two IDs,
+// so deduping by ID leaves every duplicate check meaning what it says.
 type collector struct {
 	mu       sync.Mutex
 	received map[string][]map[string]interface{}
 	total    int
+	ids      map[string]bool
+	// redelivered - messages received again under an ID already counted.
+	redelivered int
 }
 
-func (c *collector) add(gen string, data map[string]interface{}) {
+func newCollector() *collector {
+	return &collector{received: map[string][]map[string]interface{}{}, ids: map[string]bool{}}
+}
+
+func (c *collector) add(id, gen string, data map[string]interface{}) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.ids[id] {
+		c.redelivered++
+		return
+	}
+	c.ids[id] = true
 	c.received[gen] = append(c.received[gen], data)
 	c.total++
+}
+
+func (c *collector) redeliveries() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.redelivered
 }
 
 func (c *collector) totalCount() int {
@@ -639,7 +664,7 @@ func startSubscriberWithEmulator(t *testing.T, launcher string) (emu *emulator, 
 	sub := client.Subscriber(subName)
 	sub.ReceiveSettings.MaxOutstandingMessages = 1000
 
-	got = &collector{received: make(map[string][]map[string]interface{})}
+	got = newCollector()
 	receiveDone := make(chan error, 1)
 	go func() {
 		receiveDone <- sub.Receive(ctx, func(_ context.Context, msg *pubsub.Message) {
@@ -651,7 +676,7 @@ func startSubscriberWithEmulator(t *testing.T, launcher string) (emu *emulator, 
 				return
 			}
 			gen, _ := data["generator"].(string)
-			got.add(gen, data)
+			got.add(msg.ID, gen, data)
 		})
 	}()
 
@@ -659,6 +684,9 @@ func startSubscriberWithEmulator(t *testing.T, launcher string) (emu *emulator, 
 		cancel()
 		if err := <-receiveDone; err != nil && ctx.Err() == nil {
 			t.Fatalf("subscription receive failed: %v", err)
+		}
+		if n := got.redeliveries(); n > 0 {
+			t.Logf("the subscription redelivered %d messages already received; each was counted once", n)
 		}
 	}
 	return emu, got, stop
