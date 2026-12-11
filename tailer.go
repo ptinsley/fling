@@ -901,10 +901,15 @@ func (t *tailer) flushPartials() {
 	}
 }
 
+// closeAll closes every file on the way out. Each is remembered by the group as
+// shipped to the offset reading reached - less an unterminated line not handed
+// on, if Stop came first - rather than forgotten: a sibling still making its
+// last open at shutdown would otherwise find it unclaimed and read it again
+// from the start.
 func (t *tailer) closeAll() {
 	for _, f := range t.files() {
 		f.file.Close()
-		t.registry.release(f)
+		t.registry.retire(f, f.consumed-int64(len(f.partial)))
 	}
 }
 

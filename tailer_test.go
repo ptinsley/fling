@@ -1911,6 +1911,37 @@ func TestTailerReadsAShippedInodeWithSmallerContentFromTheStart(t *testing.T) {
 	}
 }
 
+// When a glob's tailers finish at shutdown, one may exit before a sibling has
+// made its last open. The file it held must not then look unclaimed: the
+// sibling would read it from byte 0 and ship it twice. Here the sibling is not
+// started until the owner has exited.
+func TestTailerSiblingDoesNotReplayAFileItsOwnerClosed(t *testing.T) {
+	dir := t.TempDir()
+	path, path1 := filepath.Join(dir, "app.log"), filepath.Join(dir, "app.log.1")
+	writeFile(t, path, "a-1\n")
+
+	registry := newFileRegistry()
+	owner := startRegisteredTailer(path, true, testPollInterval, time.Hour, registry)
+	t.Cleanup(owner.Stop)
+	expectLines(t, owner, "a-1")
+	if err := os.Rename(path, path1); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "b-1\n")
+	expectLines(t, owner, "b-1")
+
+	owner.Finish()
+	expectClosed(t, owner)
+	<-owner.done
+
+	if got := finishedLines(t, registry, path1); len(got) != 0 {
+		t.Errorf("sibling on app.log.1 delivered %q after its owner finished, want nothing", got)
+	}
+	if got := finishedLines(t, registry, path); len(got) != 0 {
+		t.Errorf("sibling on app.log delivered %q after its owner finished, want nothing", got)
+	}
+}
+
 // The glob watcher skips a matched path whose file a tailer of its group holds
 // or has shipped - but only that file. A different file later at the same name
 // is new, and gets a tailer.
