@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -1734,80 +1735,225 @@ func TestGlobDoesNotRetailARotatedFile(t *testing.T) {
 // --- Pub/Sub outage ----------------------------------------------------------
 
 const (
-	// outageDuration is longer than the 60s the Pub/Sub client allows a publish,
-	// retries included, by default. Past that the old publisher gave up on each
-	// batch, logged it, and read the next 1000 events in to drop the same way.
-	outageDuration = 75 * time.Second
+	// publishTimeoutDefault is how long the Pub/Sub client allows a publish,
+	// retries included, unless told otherwise: PublishSettings.Timeout bounds
+	// each bundle and the generated client puts gax.WithTimeout(60s) on the
+	// RPC. Once an outage outlasted it, the old publisher failed every message
+	// in flight, logged each, and flow control let the next thousand in to fail
+	// the same way.
+	publishTimeoutDefault = 60 * time.Second
+	// outageHold is how long each outage scenario keeps a publish outstanding,
+	// measured from a signal that one is: comfortably past
+	// publishTimeoutDefault.
+	outageHold = publishTimeoutDefault + 15*time.Second
+	// connLossHold is the same for the connection-loss scenario, with a smaller
+	// margin: that outage ends only at a dial fling makes after it, and gRPC's
+	// reconnect backoff - about 70s and 115s in for the dials either side of
+	// it - turns every second of margin into up to a minute more test.
+	connLossHold = publishTimeoutDefault + 5*time.Second
 	// outageLines is written during the outage: past the 1000 messages flow
 	// control holds plus the 1000-event output channel, so the tailer is blocked
 	// and the rest waits in the file.
 	outageLines = 3000
+	// outageSignalTimeout bounds the wait for fling to show it is trying to
+	// publish once the backlog is written.
+	outageSignalTimeout = 30 * time.Second
+	// outageRecoveryTimeout bounds the wait for the backlog to arrive once the
+	// outage ends. After connection failures gRPC backs off reconnecting by up
+	// to 120s (plus jitter) between attempts, so this is longer than
+	// messageWaitTimeout.
+	outageRecoveryTimeout = 3 * time.Minute
 )
 
-// TestPubSubOutageLosesNothing freezes the emulator for longer than the client's
-// default publish timeout while fling has a backlog, then lets it answer again.
-// Every line must arrive exactly once: during an outage the backlog belongs in
-// the log file, held there by flow control, not dropped.
-func TestPubSubOutageLosesNothing(t *testing.T) {
-	launcher := requirePrereqs(t)
+// outageProxy - a TCP proxy between fling and the emulator, counting what
+// passes so a test can see fling's traffic rather than infer it from time.
+// While down it closes every connection it accepts at once, and on going down
+// it cuts every connection it was forwarding: the client sees each attempt fail
+// and must retry on a new connection, which is what losing Pub/Sub looks like
+// from the client, unlike a frozen server whose connections stay open.
+type outageProxy struct {
+	host     string
+	upstream string
+	listener net.Listener
 
-	const generator = "outage"
-	dir := t.TempDir()
-	bin := buildFling(t, dir)
-	emu, got, stopReceiving := startSubscriberWithEmulator(t, launcher)
-	// If the test fails mid-outage, let the emulator answer so cleanup is quick.
-	t.Cleanup(func() { _ = syscall.Kill(-emu.pgid, syscall.SIGCONT) })
+	mu    sync.Mutex
+	down  bool
+	conns map[net.Conn]struct{}
+	// forwarded counts connections passed through to the emulator.
+	forwarded int
+	// refused records when each connection accepted while down was closed.
+	refused []time.Time
+	// upstreamBytes counts bytes fling sent towards the emulator.
+	upstreamBytes int64
+}
 
-	logPath := filepath.Join(dir, "app.log")
-	if err := os.WriteFile(logPath, nil, 0644); err != nil {
-		t.Fatalf("could not create %s: %v", logPath, err)
+// startOutageProxy listens on a free local port and forwards to upstream until
+// the test ends.
+func startOutageProxy(t *testing.T, upstream string) *outageProxy {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("could not listen for the outage proxy: %v", err)
 	}
-	configPath := writeSingleFileConfig(t, dir, logPath, generator)
-
-	flingOut := startFling(t, bin, configPath, emu.host)
-	if !waitFor(tailReadyTimeout, func() bool { return followingFile(flingOut.String(), logPath) }) {
-		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
-			logPath, tailReadyTimeout, lastLines(flingOut.String(), 40))
+	p := &outageProxy{
+		host:     listener.Addr().String(),
+		upstream: upstream,
+		listener: listener,
+		conns:    make(map[net.Conn]struct{}),
 	}
 
-	// Publishing works before the outage.
-	appendLines(t, logPath, generator+" before")
-	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] == 1 }) {
-		t.Fatalf("first line never arrived within %s\nfling output (tail):\n%s",
-			messageWaitTimeout, lastLines(flingOut.String(), 40))
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			p.handle(conn)
+		}
+	}()
+
+	t.Cleanup(func() {
+		listener.Close()
+		<-acceptDone
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for conn := range p.conns {
+			conn.Close()
+		}
+	})
+
+	return p
+}
+
+func (p *outageProxy) handle(client net.Conn) {
+	p.mu.Lock()
+	if p.down {
+		p.refused = append(p.refused, time.Now())
+		p.mu.Unlock()
+		client.Close()
+
+		return
+	}
+	p.forwarded++
+	p.mu.Unlock()
+
+	server, err := net.Dial("tcp", p.upstream)
+	if err != nil {
+		client.Close()
+
+		return
 	}
 
-	emu.signal(t, syscall.SIGSTOP)
-	outageStart := time.Now()
+	p.mu.Lock()
+	if p.down {
+		// Went down while dialling: this connection must not get through.
+		p.mu.Unlock()
+		client.Close()
+		server.Close()
 
+		return
+	}
+	p.conns[client] = struct{}{}
+	p.conns[server] = struct{}{}
+	p.mu.Unlock()
+
+	var once sync.Once
+	closeBoth := func() {
+		once.Do(func() {
+			client.Close()
+			server.Close()
+			p.mu.Lock()
+			delete(p.conns, client)
+			delete(p.conns, server)
+			p.mu.Unlock()
+		})
+	}
+	go func() {
+		defer closeBoth()
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := client.Read(buf)
+			if n > 0 {
+				p.mu.Lock()
+				p.upstreamBytes += int64(n)
+				p.mu.Unlock()
+				if _, werr := server.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer closeBoth()
+		_, _ = io.Copy(client, server)
+	}()
+}
+
+// setDown starts or ends the outage. Starting it cuts every connection being
+// forwarded.
+func (p *outageProxy) setDown(down bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.down = down
+	if down {
+		for conn := range p.conns {
+			conn.Close()
+		}
+	}
+}
+
+func (p *outageProxy) forwardedCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.forwarded
+}
+
+// refusedTimes - when each connection accepted during the outage was closed
+func (p *outageProxy) refusedTimes() []time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]time.Time(nil), p.refused...)
+}
+
+func (p *outageProxy) upstreamByteCount() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.upstreamBytes
+}
+
+// publishedCount - publishes fling has seen acknowledged. It runs with -d, which
+// logs each one as it settles.
+func publishedCount(output string) int {
+	return strings.Count(output, `"msg":"Published Message"`)
+}
+
+// outageBacklog - the lines written during an outage
+func outageBacklog(generator string) []string {
 	backlog := make([]string, outageLines)
 	for i := range backlog {
 		backlog[i] = fmt.Sprintf("%s seq=%d", generator, i)
 	}
-	appendLines(t, logPath, backlog...)
+	return backlog
+}
 
-	// Hold the outage. Nothing can arrive, so there is nothing to poll for;
-	// the duration is the scenario.
-	time.Sleep(outageDuration - time.Since(outageStart))
-	emu.signal(t, syscall.SIGCONT)
+// assertDeliveredOnce fails for every line of want that did not arrive exactly
+// once.
+func assertDeliveredOnce(t *testing.T, got *collector, generator string, want []string) {
+	t.Helper()
 
-	want := outageLines + 1
-	if !waitFor(messageWaitTimeout, func() bool { return got.counts()[generator] >= want }) {
-		t.Fatalf("got %d of %d lines within %s of a %s outage ending; fling dropped what it could not publish\n"+
-			"fling output (tail):\n%s",
-			got.counts()[generator], want, messageWaitTimeout, outageDuration,
-			lastLines(flingOut.String(), 20))
-	}
-	time.Sleep(settleDelay)
-	stopReceiving()
-
-	seen := make(map[string]int, want)
+	seen := make(map[string]int, len(want))
 	for _, msg := range got.forGenerator(generator) {
 		text, _ := msg["message"].(string)
 		seen[text]++
 	}
 	var missing, duplicated int
-	for _, text := range append([]string{generator + " before"}, backlog...) {
+	for _, text := range want {
 		switch seen[text] {
 		case 0:
 			missing++
@@ -1817,10 +1963,186 @@ func TestPubSubOutageLosesNothing(t *testing.T) {
 		}
 	}
 	if missing > 0 || duplicated > 0 {
-		t.Errorf("%d missing and %d duplicated of %d lines across the outage", missing, duplicated, want)
+		t.Errorf("%d missing and %d duplicated of %d lines across the outage", missing, duplicated, len(want))
 	}
+}
+
+// startOutageScenario starts fling on an empty file, publishing to host, and
+// waits until a first line has been published and acknowledged, so the outage
+// that follows begins with nothing in flight.
+func startOutageScenario(t *testing.T, generator, host string, got *collector) (logPath string, flingOut *safeBuffer) {
+	t.Helper()
+
+	dir := t.TempDir()
+	bin := buildFling(t, dir)
+
+	logPath = filepath.Join(dir, "app.log")
+	if err := os.WriteFile(logPath, nil, 0644); err != nil {
+		t.Fatalf("could not create %s: %v", logPath, err)
+	}
+	configPath := writeSingleFileConfig(t, dir, logPath, generator)
+
+	flingOut = startFling(t, bin, configPath, host)
+	if !waitFor(tailReadyTimeout, func() bool { return followingFile(flingOut.String(), logPath) }) {
+		t.Fatalf("fling never reported following %s within %s\nfling output (tail):\n%s",
+			logPath, tailReadyTimeout, lastLines(flingOut.String(), 40))
+	}
+
+	// Publishing works before the outage, and fling has had both its startup
+	// message and this line acknowledged: nothing is in flight.
+	appendLines(t, logPath, generator+" before")
+	if !waitFor(messageWaitTimeout, func() bool {
+		return got.counts()[generator] == 1 && publishedCount(flingOut.String()) >= 2
+	}) {
+		t.Fatalf("first line not delivered and acknowledged within %s: %d arrived, %d acknowledged to fling\n"+
+			"fling output (tail):\n%s",
+			messageWaitTimeout, got.counts()[generator], publishedCount(flingOut.String()),
+			lastLines(flingOut.String(), 40))
+	}
+
+	return logPath, flingOut
+}
+
+// awaitBacklog waits for the line before the outage plus the backlog to arrive,
+// then checks each arrived exactly once and that fling never gave up on one.
+func awaitBacklog(t *testing.T, got *collector, stopReceiving func(), flingOut *safeBuffer, generator string, backlog []string) {
+	t.Helper()
+
+	want := append([]string{generator + " before"}, backlog...)
+	if !waitFor(outageRecoveryTimeout, func() bool { return got.counts()[generator] >= len(want) }) {
+		t.Fatalf("got %d of %d lines within %s of the outage ending; fling dropped what it could not publish\n"+
+			"fling output (tail):\n%s",
+			got.counts()[generator], len(want), outageRecoveryTimeout, lastLines(flingOut.String(), 20))
+	}
+	time.Sleep(settleDelay)
+	stopReceiving()
+
+	assertDeliveredOnce(t, got, generator, want)
 	if strings.Contains(flingOut.String(), "Failed to publish message") {
 		t.Errorf("fling logged a failed publish during the outage; it should have kept retrying\nfling output (tail):\n%s",
 			lastLines(flingOut.String(), 20))
 	}
+}
+
+// TestPubSubOutageLosesNothing freezes the emulator with SIGSTOP while fling has
+// a backlog. The connection stays open and the kernel keeps accepting what fling
+// writes, so a Publish sent during the freeze simply hangs: no error, no retry,
+// no reconnect - TestPubSubConnectionLossLosesNothing covers those. What this
+// covers is a single RPC outstanding past the client's default 60s publish
+// timeout, which used to fail it and every message it carried.
+//
+// fling reaches the emulator through outageProxy, here only forwarding, so the
+// bytes fling sends after the freeze show that a Publish really was written to
+// the frozen server; the freeze is then held for outageHold from that moment.
+// Every line must arrive exactly once: the freeze loses no request and no
+// response, it only delays them.
+func TestPubSubOutageLosesNothing(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "outage"
+	emu, got, stopReceiving := startSubscriberWithEmulator(t, launcher)
+	// If the test fails mid-outage, let the emulator answer so cleanup is quick.
+	t.Cleanup(func() { _ = syscall.Kill(-emu.pgid, syscall.SIGCONT) })
+	proxy := startOutageProxy(t, emu.host)
+
+	logPath, flingOut := startOutageScenario(t, generator, proxy.host, got)
+
+	emu.signal(t, syscall.SIGSTOP)
+	bytesAtFreeze := proxy.upstreamByteCount()
+
+	backlog := outageBacklog(generator)
+	appendLines(t, logPath, backlog...)
+
+	// A Publish carrying backlog lines is kilobytes; nothing else fling sends
+	// on an idle connection comes close.
+	const publishBytes = 1024
+	if !waitFor(outageSignalTimeout, func() bool {
+		return proxy.upstreamByteCount()-bytesAtFreeze >= publishBytes
+	}) {
+		t.Fatalf("fling sent %d bytes towards the frozen emulator within %s of the backlog, want a Publish (>= %d)\n"+
+			"fling output (tail):\n%s",
+			proxy.upstreamByteCount()-bytesAtFreeze, outageSignalTimeout, publishBytes,
+			lastLines(flingOut.String(), 20))
+	}
+
+	// A Publish is outstanding against a server that cannot answer. Holding
+	// that for outageHold is the scenario itself, so this one wait is a fixed
+	// duration; it watches for the failure it exists to catch meanwhile.
+	if waitFor(outageHold, func() bool { return strings.Contains(flingOut.String(), "Failed to publish message") }) {
+		t.Fatalf("fling gave up on a publish while the emulator was frozen\nfling output (tail):\n%s",
+			lastLines(flingOut.String(), 20))
+	}
+	emu.signal(t, syscall.SIGCONT)
+
+	awaitBacklog(t, got, stopReceiving, flingOut, generator, backlog)
+}
+
+// TestPubSubConnectionLossLosesNothing takes Pub/Sub away outright: outageProxy
+// cuts fling's connection and closes every new one, so each Publish fails
+// Unavailable and fling has to retry, reconnecting, until the proxy forwards
+// again - which it does only after fling has been retrying past the client's
+// default 60s publish timeout. The proxy's own count of refused connections is
+// the evidence fling was still trying throughout.
+//
+// Every line must arrive, and exactly once. Pub/Sub is at-least-once, but this
+// scenario gives a duplicate no legitimate way in: the outage starts only once
+// every publish fling had made was acknowledged to it, so no request is in
+// flight when connections are cut; during the outage no connection reaches the
+// emulator, so no request is processed whose response is then lost; and after
+// it, attempts carry no deadline, so none is abandoned and retried after the
+// emulator took it. A duplicate here is fling republishing something that had
+// already succeeded.
+func TestPubSubConnectionLossLosesNothing(t *testing.T) {
+	launcher := requirePrereqs(t)
+
+	const generator = "connloss"
+	emu, got, stopReceiving := startSubscriberWithEmulator(t, launcher)
+	proxy := startOutageProxy(t, emu.host)
+
+	logPath, flingOut := startOutageScenario(t, generator, proxy.host, got)
+	if proxy.forwardedCount() == 0 {
+		t.Fatal("a line arrived but no connection went through the proxy; fling is not publishing through it")
+	}
+
+	proxy.setDown(true)
+	backlog := outageBacklog(generator)
+	appendLines(t, logPath, backlog...)
+
+	// fling notices: the backlog's publishes find no connection and it dials
+	// again.
+	if !waitFor(outageSignalTimeout, func() bool { return len(proxy.refusedTimes()) > 0 }) {
+		t.Fatalf("fling made no connection attempt within %s of the backlog being written during the outage\n"+
+			"fling output (tail):\n%s",
+			outageSignalTimeout, lastLines(flingOut.String(), 20))
+	}
+	firstAttempt := proxy.refusedTimes()[0]
+
+	// Hold the outage until fling is seen still dialling connLossHold after its
+	// first failed attempt - past the point the default timeout gave up. gRPC
+	// backs off up to 120s between attempts, so allow two of those beyond it.
+	// Watch for the failure the scenario exists to catch meanwhile.
+	holdBound := connLossHold + 2*120*time.Second
+	stillTrying := func() bool {
+		times := proxy.refusedTimes()
+		return times[len(times)-1].Sub(firstAttempt) >= connLossHold
+	}
+	failed := func() bool { return strings.Contains(flingOut.String(), "Failed to publish message") }
+	if !waitFor(holdBound, func() bool { return failed() || stillTrying() }) {
+		t.Fatalf("fling made no connection attempt %s or more after its first one (%d attempts in %s); it stopped retrying\n"+
+			"fling output (tail):\n%s",
+			connLossHold, len(proxy.refusedTimes()), holdBound, lastLines(flingOut.String(), 20))
+	}
+	if failed() {
+		t.Fatalf("fling gave up on a publish %s into the outage\nfling output (tail):\n%s",
+			time.Since(firstAttempt).Round(time.Second), lastLines(flingOut.String(), 20))
+	}
+	if n := got.counts()[generator]; n != 1 {
+		t.Fatalf("%d lines arrived during the outage, want only the 1 from before it; the proxy let traffic through", n)
+	}
+	t.Logf("fling dialled %d times over %s of outage", len(proxy.refusedTimes()),
+		time.Since(firstAttempt).Round(time.Second))
+
+	proxy.setDown(false)
+
+	awaitBacklog(t, got, stopReceiving, flingOut, generator, backlog)
 }
