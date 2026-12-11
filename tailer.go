@@ -111,7 +111,8 @@ type followedFile struct {
 // finished reports whether a finishing tailer is done with f: read to its
 // target, finishing any line that crosses it, or to EOF if the file has shrunk
 // since. A file with no target yet, or failing to read, is not done, whatever
-// its offset says.
+// its offset says. atEOF only counts from a read made since the target was
+// taken: takeTarget clears it.
 //
 // A line crossing the target cannot hold this off for long: one that keeps
 // growing reaches the cap, its start ships as Truncated, and the rest is
@@ -167,6 +168,9 @@ type tailer struct {
 	// asleep - if set, called each time the tailer goes to sleep with every
 	// file at EOF. Only tests set it, before start.
 	asleep func()
+	// fstat - if set, used in place of File.Stat to take a finishing file's
+	// target. Only tests set it, before start, to make a stat fail.
+	fstat func(*os.File) (os.FileInfo, error)
 
 	// Owned by the run goroutine.
 	current    *followedFile
@@ -423,7 +427,11 @@ func (t *tailer) advanceFinish() {
 // its buffer if that is more - a truncated file's buffered lines still count.
 // If the descriptor cannot be statted, f is left without a target to try again.
 func (t *tailer) takeTarget(f *followedFile) {
-	info, err := f.file.Stat()
+	stat := (*os.File).Stat
+	if t.fstat != nil {
+		stat = t.fstat
+	}
+	info, err := stat(f.file)
 	if err != nil {
 		if msg := err.Error(); msg != f.statErr {
 			f.statErr = msg
@@ -437,6 +445,11 @@ func (t *tailer) takeTarget(f *followedFile) {
 
 	f.target = max(f.consumed+int64(f.reader.Buffered()), info.Size())
 	f.hasTarget = true
+	// An EOF from before the target says nothing about reaching it: bytes
+	// may have arrived between that read and this stat, and the target
+	// covers them. Only a read from here on can show the file shrank short
+	// of it.
+	f.atEOF = false
 }
 
 // doneWith reports whether f needs no more reading: only ever once finishing.

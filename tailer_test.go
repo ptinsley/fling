@@ -2108,3 +2108,38 @@ func TestGlobWatchAsksTheRegistryAgainForASkippedPath(t *testing.T) {
 		t.Errorf("scan after the file was let go, unshipped, started %q, want [%s]", got, path)
 	}
 }
+
+// An EOF reached while a finishing file had no target says nothing about the
+// target taken later. Here stats for a target fail through the first pass of
+// the finish; the file is read to EOF regardless; a line is appended while the
+// tailer sleeps; and the next stat succeeds, its target covering that line.
+// The old EOF must not count as reaching it: the line is read before Lines
+// closes.
+func TestTailerFinishReadsToATargetTakenAfterAnEOF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "a\n")
+
+	tl := newTailerState(path, true, testPollInterval, time.Hour, nil)
+	statFailed, appended := false, false
+	// Both hooks run on the tailer's goroutine.
+	tl.fstat = func(f *os.File) (os.FileInfo, error) {
+		if !appended {
+			statFailed = true
+			return nil, syscall.EIO
+		}
+		return f.Stat()
+	}
+	tl.asleep = func() {
+		if statFailed && !appended {
+			appended = true
+			appendFile(t, path, "b\n")
+		}
+	}
+	tl.start()
+	t.Cleanup(tl.Stop)
+
+	expectLines(t, tl, "a")
+	tl.Finish()
+	expectLines(t, tl, "b")
+	expectClosed(t, tl)
+}
