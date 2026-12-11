@@ -47,7 +47,13 @@ const (
 	tailReadBatch = 500
 	// tailMaxLine - the longest line delivered. Bytes with no newline in sight
 	// are delivered in pieces of this size rather than held without limit.
-	tailMaxLine = 1 << 20
+	//
+	// It is Pub/Sub's limit on a publish request (MaxPublishRequestBytes in
+	// cloud.google.com/go/pubsub/v2), the tightest bound among the outputs. Any
+	// line that could ship whole still does, however large - a big JSON event
+	// split in two is two events no parser accepts - and a longer one could
+	// never be published whole anyway, so holding more of it buys nothing.
+	tailMaxLine = 10_000_000
 	// tailKeepBuffer - a line buffer grown past this by a long line is released
 	// once the line is delivered, rather than kept for the life of the file.
 	tailKeepBuffer = 64 << 10
@@ -120,6 +126,8 @@ type tailer struct {
 	fromStart    bool
 	pollInterval time.Duration
 	drainWindow  time.Duration
+	// maxLine - the line cap, tailMaxLine but for tests that need a small one.
+	maxLine int
 
 	stop       chan struct{}
 	finish     chan struct{}
@@ -167,7 +175,16 @@ func startTailer(path string, fromStart bool, pollInterval, drainWindow time.Dur
 }
 
 func startRegisteredTailer(path string, fromStart bool, pollInterval, drainWindow time.Duration, registry *fileRegistry) *tailer {
-	t := &tailer{
+	t := newTailerState(path, fromStart, pollInterval, drainWindow, registry)
+	t.start()
+
+	return t
+}
+
+// newTailerState builds a tailer without starting it, so a test can adjust it
+// first; start begins following.
+func newTailerState(path string, fromStart bool, pollInterval, drainWindow time.Duration, registry *fileRegistry) *tailer {
+	return &tailer{
 		registry:     registry,
 		Lines:        make(chan *tailLine),
 		path:         path,
@@ -178,12 +195,14 @@ func startRegisteredTailer(path string, fromStart bool, pollInterval, drainWindo
 		finish:       make(chan struct{}),
 		done:         make(chan struct{}),
 
+		maxLine:            tailMaxLine,
 		firstOpenAttempted: make(chan struct{}),
 		skipExisting:       !fromStart,
 	}
-	go t.run()
+}
 
-	return t
+func (t *tailer) start() {
+	go t.run()
 }
 
 // Stop ends the tailer and waits for it to exit. A line the consumer has not
@@ -532,7 +551,7 @@ func (t *tailer) restartTruncated(f *followedFile) bool {
 
 // read sends up to tailReadBatch lines from f. An unterminated tail is held
 // back until its newline arrives, so a line caught mid-write is never split in
-// two - unless it outgrows tailMaxLine, when it ships in pieces of that size. It
+// two - unless it outgrows the line cap, when it ships in pieces of that size. It
 // reports why it stopped, and false for ok once stopped.
 func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 	if t.doneWith(f) {
@@ -560,11 +579,11 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 			if complete {
 				length-- // the newline is not part of the line
 			}
-			if length <= tailMaxLine {
+			if length <= t.maxLine {
 				break
 			}
-			text := string(f.partial[:tailMaxLine])
-			f.partial = f.partial[:copy(f.partial, f.partial[tailMaxLine:])]
+			text := string(f.partial[:t.maxLine])
+			f.partial = f.partial[:copy(f.partial, f.partial[t.maxLine:])]
 			if cap(f.partial) > tailKeepBuffer {
 				f.partial = bytes.Clone(f.partial)
 			}

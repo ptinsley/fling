@@ -895,29 +895,61 @@ func expectRun(t *testing.T, tl *tailer, c byte, n int) {
 	}
 }
 
-// Bytes without a newline are not held without limit: past tailMaxLine they
-// are delivered as a line of that length, and the rest carries on.
+// startCappedTailer starts a tailer whose line cap is maxLine rather than
+// tailMaxLine, so cap behaviour can be tested without writing tens of megabytes.
+func startCappedTailer(t *testing.T, path string, maxLine int, poll, drain time.Duration) *tailer {
+	t.Helper()
+
+	tl := newTailerState(path, true, poll, drain, nil)
+	tl.maxLine = maxLine
+	tl.start()
+	t.Cleanup(tl.Stop)
+
+	return tl
+}
+
+// Bytes without a newline are not held without limit: past the cap they are
+// delivered as a line of that length, and the rest carries on. The cap here is
+// small and several times the reader's buffer, so a capped line still spans
+// many buffer fills, as it does in production.
 func TestTailerCapsALineWithNoNewline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	const maxLine = 64 << 10
+	tl := startCappedTailer(t, path, maxLine, testPollInterval, testDrainWindow)
+
+	appendFile(t, path, strings.Repeat("x", maxLine+maxLine/2)+"\n")
+	expectRun(t, tl, 'x', maxLine)
+	expectRun(t, tl, 'x', maxLine/2)
+
+	// Unterminated: the capped piece ships now, the remainder waits for its
+	// newline like any partial line.
+	appendFile(t, path, strings.Repeat("y", maxLine+5))
+	expectRun(t, tl, 'y', maxLine)
+	appendFile(t, path, "\n")
+	expectLines(t, tl, "yyyyy")
+
+	// A line of exactly the cap is one line, not the cap and an empty line.
+	appendFile(t, path, strings.Repeat("z", maxLine)+"\nafter\n")
+	expectRun(t, tl, 'z', maxLine)
+	expectLines(t, tl, "after")
+}
+
+// The production cap is Pub/Sub's request limit, not something smaller: a large
+// but publishable event - here 3 MiB - arrives as one line.
+func TestTailerDeliversALargeLineWhole(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "")
 
 	tl := startTestTailer(t, path, true)
 
-	appendFile(t, path, strings.Repeat("x", tailMaxLine+tailMaxLine/2)+"\n")
-	expectRun(t, tl, 'x', tailMaxLine)
-	expectRun(t, tl, 'x', tailMaxLine/2)
-
-	// Unterminated: the capped piece ships now, the remainder waits for its
-	// newline like any partial line.
-	appendFile(t, path, strings.Repeat("y", tailMaxLine+5))
-	expectRun(t, tl, 'y', tailMaxLine)
-	appendFile(t, path, "\n")
-	expectLines(t, tl, "yyyyy")
-
-	// A line of exactly the cap is one line, not the cap and an empty line.
-	appendFile(t, path, strings.Repeat("z", tailMaxLine)+"\nafter\n")
-	expectRun(t, tl, 'z', tailMaxLine)
-	expectLines(t, tl, "after")
+	const size = 3 << 20
+	appendFile(t, path, strings.Repeat("j", size)+"\n")
+	expectRun(t, tl, 'j', size)
+	if tailMaxLine != 10_000_000 {
+		t.Errorf("tailMaxLine is %d, want Pub/Sub's 10,000,000-byte request limit", tailMaxLine)
+	}
 }
 
 // A read error is not EOF: until reads succeed again the file may hold lines
