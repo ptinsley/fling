@@ -68,7 +68,9 @@ Lines can still be lost in these cases:
 - **A recycled inode that looks like the shipped file.** If the filesystem gives a shipped
   file's inode number to a new file that starts with the same bytes (a fixed header: a
   banner, CSV headers, W3C `#Fields`) and is already at least as large as the shipped file
-  when the glob first checks it, it is mistaken for the shipped file and not read.
+  when the glob first checks it, it is mistaken for the shipped file and not read. This is
+  most likely when the shipped file held little more than its header, for example a rotated
+  file from a quiet period.
 - **Many rotations during a long output outage.** A rotated file stays open until it has
   been read to the end, and during an outage nothing is read. If enough rotations happen
   before outputs recover to exhaust fling's open-file limit, files rotated in after that
