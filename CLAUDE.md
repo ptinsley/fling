@@ -23,8 +23,12 @@ tools, not ones written by a script or a `go` command.
 
 ## Tests
 
-`go test ./...` is the entire pipeline: unit tests plus end-to-end scenarios that
-run a compiled fling against a real Pub/Sub emulator.
+`go test -race -timeout 20m ./...` is the entire pipeline: unit tests, a
+randomized tailer stress test, and end-to-end scenarios that run a compiled fling
+against a real Pub/Sub emulator. It takes about seven minutes - two outage tests
+each hold Pub/Sub down for over a minute - which is too close to `go test`'s
+default 10-minute timeout to leave the flag off. CI runs the same with 50 stress
+scenarios (`FLING_STRESS_SCENARIOS=50`) and a 30-minute timeout.
 
 **The emulator tests never skip.** Pub/Sub is the point of this tool, so a green
 run that quietly tested nothing is worse than a red one. Missing prerequisites
