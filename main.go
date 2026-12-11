@@ -135,6 +135,7 @@ type FlingInFile struct {
 	Outputs           []string         `json:"outputs"`
 	Injections        []FlingInjection `json:"injections"`
 	Multiline         *FlingMultiline  `json:"multiline,omitempty"`
+	MaxLineBytes      int              `json:"max_line_bytes,omitempty"`
 }
 
 // FlingMultiline - joins log records that span several physical lines into one
@@ -174,6 +175,8 @@ const (
 	// calling it truncated would be the inverse mistake, but it is still larger
 	// than MaxBytes was set to allow.
 	multilineOversizedFlag = "multiline_oversized_line"
+
+	lineTruncatedFlag = "line_truncated"
 
 	defaultMultilineMaxLines = 500
 	defaultMultilineMaxBytes = 262144
@@ -461,8 +464,14 @@ func validateConfig(config FlingConfig) error {
 	files := append(append([]FlingInFile{}, config.Input.Files...), config.Files...)
 
 	for _, file := range files {
+		if file.MaxLineBytes < 0 {
+			return fmt.Errorf("input file %q: max_line_bytes must not be negative", file.Path)
+		}
 		if file.Multiline == nil {
 			continue
+		}
+		if file.MaxLineBytes != 0 {
+			return fmt.Errorf("input file %q: max_line_bytes cannot be combined with multiline; multiline's max_bytes is the line limit for that input", file.Path)
 		}
 
 		if _, err := newMultilineAggregator(*file.Multiline); err != nil {
@@ -913,7 +922,7 @@ func startFileWorker(file FlingInFile, outputs *router, life *lifecycle, registr
 // already written, flushes what is still assembling, and returns. If shutdown
 // aborts it first, it abandons the rest and returns at once.
 func fileInWorker(file FlingInFile, outputs *router, finish <-chan struct{}, registry *fileRegistry) {
-	t := newTailer(file.Path, file.ReadFromBeginning, 0, registry)
+	t := newTailer(file.Path, file.ReadFromBeginning, lineCapFor(file), registry)
 	shutdown := finish
 
 	log.Info("tailed log")
@@ -1094,12 +1103,12 @@ func dispatchLine(line *tailLine, aggregator *multilineAggregator, file FlingInF
 	if aggregator == nil {
 		// A zero Lines omits the multiline field entirely, so events from
 		// non-multiline sources are byte-identical to before.
-		dispatchEvent(aggregatedEvent{Text: line.Text, Time: line.Time}, file, outputs)
+		dispatchEvent(aggregatedEvent{Text: line.Text, Time: line.Time, LineTruncated: line.Truncated}, file, outputs)
 
 		return
 	}
 
-	for _, event := range aggregator.add(line.Text, line.Time) {
+	for _, event := range aggregator.addLine(line.Text, line.Time, line.Truncated) {
 		dispatchEvent(event, file, outputs)
 	}
 }
@@ -1126,6 +1135,8 @@ type aggregatedEvent struct {
 	// can be both when a lone oversized line is also the tail of a record an
 	// earlier limit cut.
 	Oversized bool
+	// LineTruncated marks an event holding a line the tailer cut at its cap.
+	LineTruncated bool
 	// Lines is how many physical lines were joined. Emitted as
 	// fling.multiline.line_count so a mis-tuned pattern is visible downstream:
 	// all-1 means the pattern never matched, values pinned at MaxLines mean it is
@@ -1156,6 +1167,11 @@ type multilineAggregator struct {
 	// line, which cuts nothing. Independent of truncated and draining: a lone
 	// oversized line can equally be the tail of a record cut earlier.
 	oversized bool
+	// lineTruncated is set when the chunk being assembled holds a line the
+	// tailer cut at its cap; nextLineTruncated carries that fact from addLine
+	// to appendLine for the one line being added.
+	lineTruncated     bool
+	nextLineTruncated bool
 	// draining is set when a limit cut a record short. The lines that follow are
 	// the tail of that record rather than records of their own, so they keep being
 	// assembled - into further chunks, each still flagged truncated - until a start
@@ -1231,6 +1247,16 @@ func newMultilineAggregator(config FlingMultiline) (*multilineAggregator, error)
 // add feeds one physical line in and returns whatever records that completed. A
 // single line can close the buffered record and open the next one, so more than
 // one event can come back at once.
+// addLine is add for a line that may have been cut at the tailer's cap. The
+// event that ends up holding it is flagged line_truncated; with the cap equal to
+// MaxBytes the line also meets the record limit, so the usual drain follows.
+func (a *multilineAggregator) addLine(text string, lineTime time.Time, truncated bool) []aggregatedEvent {
+	a.nextLineTruncated = truncated
+	defer func() { a.nextLineTruncated = false }()
+
+	return a.add(text, lineTime)
+}
+
 func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedEvent {
 	events := make([]aggregatedEvent, 0, 2)
 
@@ -1329,6 +1355,10 @@ func (a *multilineAggregator) closesRecord(text string) bool {
 }
 
 func (a *multilineAggregator) appendLine(text string, lineTime time.Time) {
+	if a.nextLineTruncated {
+		a.lineTruncated = true
+	}
+
 	if len(a.buf) == 0 {
 		a.firstTime = lineTime
 	} else {
@@ -1369,12 +1399,14 @@ func (a *multilineAggregator) take() aggregatedEvent {
 		Time: a.firstTime,
 		// A drain chunk is the tail of a record a limit already cut, so it belongs
 		// to a truncated record even when nothing cut this chunk itself.
-		Truncated: a.truncated || a.draining,
-		Oversized: a.oversized,
-		Lines:     len(a.buf),
+		Truncated:     a.truncated || a.draining,
+		Oversized:     a.oversized,
+		LineTruncated: a.lineTruncated,
+		Lines:         len(a.buf),
 	}
 
 	a.buf = nil
+	a.lineTruncated = false
 	a.bytes = 0
 	a.truncated = false
 	a.oversized = false
@@ -1492,7 +1524,9 @@ func dispatchEvent(event aggregatedEvent, file FlingInFile, outputs *router) {
 		"line": event.Text,
 	}).Debug("Processing log line")
 
-	if file.IsJSON {
+	// A line cut at the cap has lost its end, so as JSON it cannot parse. Ship the
+	// raw text as a minimal event, flagged, rather than dropping it.
+	if file.IsJSON && !event.LineTruncated {
 		unmarshalErr := json.Unmarshal([]byte(event.Text), &logEntry)
 		if unmarshalErr != nil {
 			log.WithFields(log.Fields{
@@ -1521,6 +1555,9 @@ func dispatchEvent(event aggregatedEvent, file FlingInFile, outputs *router) {
 	}
 	if event.Oversized {
 		setLogFlag(logEntry, multilineOversizedFlag)
+	}
+	if event.LineTruncated {
+		setLogFlag(logEntry, lineTruncatedFlag)
 	}
 
 	// Only set when aggregating. Makes a mis-tuned pattern diagnosable from the
@@ -1642,4 +1679,20 @@ func timestampFor(lineTime time.Time) string {
 	}
 
 	return lineTime.UTC().Format(time.RFC3339Nano)
+}
+
+// lineCapFor - the tailer's line cap for an input. A multiline input's cap is its
+// record limit, so a line cut at the cap always meets max_bytes and the existing
+// drain takes over the rest of that record; there is never a second limit that
+// could disagree with the first. Other inputs use max_line_bytes, and zero means
+// the tailer's default.
+func lineCapFor(file FlingInFile) int {
+	if file.Multiline != nil {
+		if file.Multiline.MaxBytes > 0 {
+			return file.Multiline.MaxBytes
+		}
+		return defaultMultilineMaxBytes
+	}
+
+	return file.MaxLineBytes
 }

@@ -1727,3 +1727,196 @@ func TestPublisherRetriesUntilPubSubAnswers(t *testing.T) {
 		}
 	}
 }
+
+// --- Line cap ------------------------------------------------------------------
+
+// truncationOutputs is a router with one buffered output named "test".
+func truncationOutputs() (*router, chan FlingEvent) {
+	channel := make(chan FlingEvent, 16)
+	return &router{channels: map[string]interface{}{"test": channel}}, channel
+}
+
+// eventHasFlag is hasLogFlag for events still in process, whose log.flags is a
+// []string rather than the []interface{} JSON decoding produces.
+func eventHasFlag(event map[string]interface{}, flag string) bool {
+	if flags, ok := event["log.flags"].([]string); ok {
+		for _, f := range flags {
+			if f == flag {
+				return true
+			}
+		}
+		return false
+	}
+	return hasLogFlag(event, flag)
+}
+
+func drainEvents(channel chan FlingEvent) []map[string]interface{} {
+	close(channel)
+	var events []map[string]interface{}
+	for event := range channel {
+		events = append(events, event.JSON)
+	}
+	return events
+}
+
+// A line the tailer cut at its cap cannot be parsed as JSON - its end is
+// missing - so a JSON source must not try. It publishes a minimal event instead:
+// the raw text as message, flagged, with the usual source, timestamp and
+// injections, rather than dropping the line as unparseable.
+func TestTruncatedJSONLinePublishesAMinimalEvent(t *testing.T) {
+	outputs, channel := truncationOutputs()
+	file := FlingInFile{
+		Path:       "/var/log/app.json",
+		IsJSON:     true,
+		Outputs:    []string{"test"},
+		Injections: []FlingInjection{{Field: "service", Value: "api"}},
+	}
+
+	cut := `{"level":"info","payload":"aaaa`
+	dispatchLine(&tailLine{Text: cut, Time: time.Now(), Truncated: true}, nil, file, outputs)
+	events := drainEvents(channel)
+
+	if len(events) != 1 {
+		t.Fatalf("got %d events for a truncated JSON line, want 1 (it must not be dropped)", len(events))
+	}
+	event := events[0]
+	if event["message"] != cut {
+		t.Errorf("message = %q, want the raw cut-off text %q", event["message"], cut)
+	}
+	if !eventHasFlag(event, lineTruncatedFlag) {
+		t.Errorf("log.flags = %v, want %q", event["log.flags"], lineTruncatedFlag)
+	}
+	for _, field := range []string{"fling.source", "@timestamp", "service"} {
+		if _, ok := event[field]; !ok {
+			t.Errorf("minimal event is missing %s", field)
+		}
+	}
+	if _, ok := event["level"]; ok {
+		t.Error("minimal event carries a field parsed from the cut-off JSON; it must not be parsed")
+	}
+}
+
+func TestTruncatedPlainLineIsFlagged(t *testing.T) {
+	outputs, channel := truncationOutputs()
+	file := FlingInFile{Path: "/var/log/app.log", Outputs: []string{"test"}}
+
+	dispatchLine(&tailLine{Text: "cut", Time: time.Now(), Truncated: true}, nil, file, outputs)
+	dispatchLine(&tailLine{Text: "whole", Time: time.Now()}, nil, file, outputs)
+	events := drainEvents(channel)
+
+	if len(events) != 2 {
+		t.Fatalf("got %d events, want 2", len(events))
+	}
+	if !eventHasFlag(events[0], lineTruncatedFlag) {
+		t.Errorf("truncated line: log.flags = %v, want %q", events[0]["log.flags"], lineTruncatedFlag)
+	}
+	if _, ok := events[1]["log.flags"]; ok {
+		t.Errorf("whole line carries log.flags %v; only a cut line is flagged", events[1]["log.flags"])
+	}
+}
+
+// For a multiline input the tailer's cap is the record's max_bytes, so a cut
+// line always meets the record limit and the existing drain takes over: the
+// record carrying it is flagged line_truncated as well, and the continuation
+// lines after it arrive as flagged drain chunks rather than as records of their
+// own or glued to the next one.
+func TestMultilineRecordWithATruncatedLineIsFlaggedAndDrained(t *testing.T) {
+	outputs, channel := truncationOutputs()
+	file := FlingInFile{
+		Path:    "/var/log/app.log",
+		Outputs: []string{"test"},
+		Multiline: &FlingMultiline{
+			StartPattern: `^START`,
+			Mode:         multilineModeHaltBefore,
+			TimeoutMS:    1000,
+			MaxBytes:     16,
+		},
+	}
+	aggregator := mustAggregator(t, *file.Multiline)
+
+	now := time.Now()
+	for _, line := range []*tailLine{
+		{Text: "START record", Time: now},
+		{Text: "  0123456789abcd", Time: now, Truncated: true}, // exactly the cap
+		{Text: "  rest of trace", Time: now},
+		{Text: "START next", Time: now},
+	} {
+		dispatchLine(line, aggregator, file, outputs)
+	}
+	if event, ok := aggregator.flush(); ok {
+		dispatchEvent(event, file, outputs)
+	}
+	events := drainEvents(channel)
+
+	var cut, drained, next map[string]interface{}
+	for _, event := range events {
+		text, _ := event["message"].(string)
+		switch {
+		case strings.Contains(text, "0123456789abcd"):
+			cut = event
+		case strings.Contains(text, "rest of trace"):
+			drained = event
+		case strings.HasPrefix(text, "START next"):
+			next = event
+		}
+	}
+	if cut == nil || drained == nil || next == nil {
+		t.Fatalf("missing an event; got %v", events)
+	}
+	if !eventHasFlag(cut, lineTruncatedFlag) {
+		t.Errorf("event with the cut line: log.flags = %v, want %q", cut["log.flags"], lineTruncatedFlag)
+	}
+	if !eventHasFlag(drained, multilineTruncatedFlag) {
+		t.Errorf("continuation after the cut line: log.flags = %v, want it drained as %q",
+			drained["log.flags"], multilineTruncatedFlag)
+	}
+	if strings.Contains(next["message"].(string), "rest of trace") {
+		t.Error("continuation of the cut record was glued onto the next record")
+	}
+	if _, ok := next["log.flags"]; ok {
+		t.Errorf("next record carries log.flags %v; it starts clean", next["log.flags"])
+	}
+}
+
+func TestLineCapFor(t *testing.T) {
+	tests := []struct {
+		name string
+		file FlingInFile
+		want int
+	}{
+		{"plain input uses the tailer default", FlingInFile{}, 0},
+		{"plain input with max_line_bytes", FlingInFile{MaxLineBytes: 4096}, 4096},
+		{"multiline input uses its max_bytes", FlingInFile{Multiline: &FlingMultiline{MaxBytes: 1000}}, 1000},
+		{"multiline input without max_bytes uses the multiline default",
+			FlingInFile{Multiline: &FlingMultiline{}}, defaultMultilineMaxBytes},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := lineCapFor(test.file); got != test.want {
+				t.Errorf("lineCapFor = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
+func TestValidateConfigLineCap(t *testing.T) {
+	multiline := &FlingMultiline{StartPattern: "^x", Mode: multilineModeHaltBefore, TimeoutMS: 500}
+	tests := []struct {
+		name    string
+		file    FlingInFile
+		wantErr bool
+	}{
+		{"max_line_bytes alone", FlingInFile{Path: "a", MaxLineBytes: 4096}, false},
+		{"negative max_line_bytes", FlingInFile{Path: "a", MaxLineBytes: -1}, true},
+		{"max_line_bytes with multiline: two limits that could disagree",
+			FlingInFile{Path: "a", MaxLineBytes: 4096, Multiline: multiline}, true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateConfig(FlingConfig{Input: FlingInput{Files: []FlingInFile{test.file}}})
+			if (err != nil) != test.wantErr {
+				t.Errorf("validateConfig error = %v, wantErr %v", err, test.wantErr)
+			}
+		})
+	}
+}

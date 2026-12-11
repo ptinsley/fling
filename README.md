@@ -45,7 +45,7 @@ fling's own rotation an application that only reopens its logs when it restarts 
 `<file>.old` until then. Lines from the two files can interleave; `multiline` assembles each
 file's records separately. A file truncated in place (`copytruncate`) is read again from the start.
 
-Lines can still be lost in two cases a polling tailer cannot see:
+Lines can still be lost in these cases:
 
 - **`copytruncate` regrowth.** If the file is truncated and grows back past where fling had
   read within one poll, it looks like an append and the start of the new content is skipped.
@@ -98,6 +98,25 @@ Fling is configured with a JSON file. The top-level structure has three sections
 | `outputs` | []string | List of output names to send lines to |
 | `injections` | []object | Fields to inject into every log line (see below) |
 | `multiline` | object | Join records that span several lines into one event (see [Multi-line Records](#multi-line-records)). Omit for one-event-per-line. |
+| `max_line_bytes` | int | Longest line shipped whole (default 983040, 960 KiB). Not allowed with `multiline`, whose `max_bytes` is the line limit for that input. See [Long lines](#long-lines). |
+
+### Long lines
+
+A line longer than the input's limit is cut: its first `max_line_bytes` bytes (or `max_bytes`
+for a `multiline` input) ship as one event flagged `"log.flags": ["line_truncated"]`, and the
+rest of that line, up to its newline, is discarded rather than shipped as further events.
+fling never buffers more than the limit for a line, however long it runs.
+
+On an `is_json` input a cut line is not parsed, since its end is missing; it ships as a
+minimal event instead: `message` holds the raw cut-off text, alongside the flag, `@timestamp`,
+`fling.source` and the input's injections.
+
+The 960 KiB default leaves 64 KiB of a 1 MiB message for the JSON fling wraps around a line,
+which fits a default NATS message and is a tenth of Pub/Sub's 10 MB limit.
+
+On a `multiline` input the limit is `max_bytes`, so a cut line always fills its record: the
+record carrying it is flagged `line_truncated`, and the continuation lines after it arrive as
+`multiline_truncated` chunks, as for any record cut at a limit.
 
 ### injections[]
 
@@ -162,8 +181,9 @@ Four guarantees worth relying on:
   under `halt_with` (the terminator never arrived) and `continue_past` (the line the last
   marker promised never arrived).
 - **A record that is merely too big is marked differently.** A single physical line that meets
-  `max_bytes` on its own arrives whole — nothing was cut from it — so it carries
-  `"log.flags": ["multiline_oversized_line"]` instead of `multiline_truncated`. Anything
+  `max_bytes` on its own carries `"log.flags": ["multiline_oversized_line"]` instead of
+  `multiline_truncated`, plus `line_truncated` if the line was longer and had to be cut to fit
+  (see [Long lines](#long-lines)). Anything
   stitched onto it afterwards *was* cut, and is flagged `multiline_truncated` as usual. The two
   are independent rather than exclusive: a lone oversized line that is itself the tail of a
   record an earlier limit cut carries both, because both are true of it. Alert on
@@ -178,9 +198,8 @@ Bad patterns fail at startup, not per line: every regex is compiled when the con
 
 `max_bytes` is advisory — it counts the joined record exactly, but the limit is only checked
 after a line is appended, so a record can overshoot by the line that crossed it. A single line
-longer than `max_bytes` is never split: it ships whole, flagged `multiline_oversized_line`.
-`max_bytes` exists to bound a runaway *record* well below Pub/Sub's 10 MB message limit, not to
-size events precisely, and it cannot bound one enormous line.
+longer than `max_bytes` is cut at `max_bytes` (see [Long lines](#long-lines)), so no event
+holds more than `max_bytes` of one line.
 
 **Size it against whatever consumes the topic, not against Pub/Sub.** If your consumer
 enforces its own ceiling, `max_bytes` must sit below it with headroom, because that ceiling
