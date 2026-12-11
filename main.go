@@ -489,6 +489,11 @@ func validateConfig(config FlingConfig) error {
 		if file.MaxLineBytes != 0 {
 			return fmt.Errorf("input file %q: max_line_bytes cannot be combined with multiline; multiline's max_bytes is the line limit for that input", file.Path)
 		}
+		// max_bytes is this input's line cap, so it is bounded the same way.
+		if file.Multiline.MaxBytes > maxLineBytesLimit {
+			return fmt.Errorf("input file %q: multiline max_bytes %d is above %d, Pub/Sub's request size limit; a record that long could never be published",
+				file.Path, file.Multiline.MaxBytes, maxLineBytesLimit)
+		}
 
 		if _, err := newMultilineAggregator(*file.Multiline); err != nil {
 			return fmt.Errorf("input file %q: multiline: %w", file.Path, err)

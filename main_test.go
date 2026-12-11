@@ -2137,3 +2137,22 @@ func TestMultilineTruncatedLoneLineIsTruncatedNotOversized(t *testing.T) {
 		t.Error("cut lone line flagged oversized, which says nothing was cut")
 	}
 }
+
+// multiline's max_bytes is the input's line cap, so it gets the same bound as
+// max_line_bytes: a cap above Pub/Sub's request limit only admits lines no
+// publish can carry, after holding each of them in memory.
+func TestValidateConfigBoundsMultilineMaxBytes(t *testing.T) {
+	for _, test := range []struct {
+		maxBytes int
+		wantErr  bool
+	}{
+		{10_000_000, false},
+		{10_000_001, true},
+	} {
+		multiline := &FlingMultiline{StartPattern: "^x", Mode: multilineModeHaltBefore, TimeoutMS: 500, MaxBytes: test.maxBytes}
+		err := validateConfig(FlingConfig{Input: FlingInput{Files: []FlingInFile{{Path: "a", Multiline: multiline}}}})
+		if (err != nil) != test.wantErr {
+			t.Errorf("max_bytes %d: validateConfig error = %v, wantErr %v", test.maxBytes, err, test.wantErr)
+		}
+	}
+}

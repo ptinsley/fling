@@ -157,7 +157,7 @@ Lines are joined with `\n` and the event is timestamped from its **first** line.
 | `mode` | string | **(required)** One of the four modes below |
 | `timeout_ms` | int | **(required)** Emit a record after this long without a new line. Without it, the last record of an idle file would never ship |
 | `max_lines` | int | Force-emit after this many lines (default: 500) |
-| `max_bytes` | int | Force-emit at this size (default: 262144) |
+| `max_bytes` | int | Force-emit at this size, and the line limit for the input (default: 262144; at most 10000000, Pub/Sub's request limit) |
 
 Modes match [Vector's file source](https://vector.dev/docs/reference/configuration/sources/file/),
 so a pattern can move between the two without reinterpretation:
