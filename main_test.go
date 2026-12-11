@@ -1525,6 +1525,69 @@ func TestShutdownAbortsAnInputBlockedOnAFullOutput(t *testing.T) {
 	}
 }
 
+// The signal and the release of the inputs must be separate steps, with the
+// failure baseline sampled in between. The signal context is cancelled the
+// moment SIGTERM arrives; if the inputs finished on that, an input could flush
+// its last multiline record and have its publish fail - and be counted - before
+// main reached shutdown and sampled the baseline, and fling would exit 0 having
+// lost it.
+//
+// The worker here holds an unterminated multiline record, and the output fails
+// every event as it receives it, as a NotFound topic would. After the signal the
+// test gives the input a second to deliver - the old ordering flushed the record
+// within one poll - before calling shutdown. That second is the window the bug
+// lived in, not a wait for the system to catch up: expiring is the passing
+// outcome, and what is asserted is that nothing was delivered during it.
+func TestShutdownCountsFailuresFromRecordsFlushedAfterTheSignal(t *testing.T) {
+	logs := captureLogs(t)
+
+	path := filepath.Join(t.TempDir(), "multiline.log")
+	if err := os.WriteFile(path, []byte("START a record\n  continued\n"), 0644); err != nil {
+		t.Fatalf("could not write %s: %v", path, err)
+	}
+
+	signalCtx, signal := context.WithCancel(context.Background())
+	defer signal()
+	life := newLifecycle(signalCtx)
+
+	out := make(chan FlingEvent, 10)
+	life.outputs.Add(1)
+	go func() {
+		defer life.outputs.Done()
+		for range out {
+			life.publishFailures.Add(1)
+		}
+	}()
+
+	channels := map[string]interface{}{"out": out}
+	file := FlingInFile{
+		Path:              path,
+		ReadFromBeginning: true,
+		Outputs:           []string{"out"},
+		// A timeout far beyond the test, so only shutdown flushes the record.
+		Multiline: &FlingMultiline{
+			StartPattern:     "^START",
+			ConditionPattern: "^START",
+			Mode:             multilineModeHaltBefore,
+			TimeoutMS:        int(time.Hour / time.Millisecond),
+		},
+	}
+	startFileWorker(file, life.router(channels), life, nil)
+
+	signal()
+	if waitFor(time.Second, func() bool { return life.publishFailures.Load() > 0 }) {
+		t.Errorf("the input delivered its last record on the signal alone, before shutdown "+
+			"sampled the failure baseline; %d failure(s) counted", life.publishFailures.Load())
+	}
+
+	if life.shutdown(channels, 5*time.Second) {
+		t.Fatalf("shutdown reported success although the record flushed on shutdown failed to publish\nlogs:\n%s", logs)
+	}
+	if !strings.Contains(logs.String(), `"failed_publishes":1`) {
+		t.Errorf("shutdown did not log the one failed publish\nlogs:\n%s", logs)
+	}
+}
+
 func TestOutputGrace(t *testing.T) {
 	for timeout, want := range map[time.Duration]time.Duration{
 		400 * time.Millisecond: 100 * time.Millisecond,

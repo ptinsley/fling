@@ -259,13 +259,22 @@ func main() {
 }
 
 // lifecycle - what shutdown needs to stop fling in order. Inputs are told to
-// finish when ctx is done, and aborted if they miss their deadline; outputs run
-// until their channels are closed, which can only happen once every input has
-// stopped sending to them.
+// finish when shutdown closes finish, and aborted if they miss their deadline;
+// outputs run until their channels are closed, which can only happen once every
+// input has stopped sending to them.
 type lifecycle struct {
+	// ctx is done once the signal arrives. It stops new work from starting -
+	// a glob input stops looking for files - but inputs do not finish on it.
 	ctx     context.Context
 	inputs  sync.WaitGroup
 	outputs sync.WaitGroup
+
+	// finish is closed by shutdown, once it has sampled the failure baseline,
+	// to have every input deliver what is written and return. Were inputs to
+	// finish on ctx instead, one could flush its last record and have the
+	// publish fail before shutdown sampled the baseline, and the loss would go
+	// unreported in the exit status.
+	finish chan struct{}
 
 	// abort is closed when inputs miss their share of the shutdown timeout.
 	// File workers then stop waiting on full output channels, stop their
@@ -281,7 +290,7 @@ type lifecycle struct {
 }
 
 func newLifecycle(ctx context.Context) *lifecycle {
-	return &lifecycle{ctx: ctx, abort: make(chan struct{})}
+	return &lifecycle{ctx: ctx, finish: make(chan struct{}), abort: make(chan struct{})}
 }
 
 // router - what file inputs hand their events to
@@ -316,7 +325,11 @@ func (l *lifecycle) shutdown(outputChannels map[string]interface{}, timeout time
 	defer cancel()
 	inputDeadline, cancelInputs := context.WithTimeout(deadline, timeout-outputGrace(timeout))
 	defer cancelInputs()
+	// Sampled before the inputs are released, so that everything they publish
+	// from here on - every record flushed on shutdown included - is counted as
+	// lost if it fails.
 	failuresBefore := l.publishFailures.Load()
+	close(l.finish)
 	clean := true
 
 	if !waitOrDone(&l.inputs, inputDeadline.Done()) {
@@ -904,16 +917,16 @@ func startFileWorker(file FlingInFile, outputs *router, life *lifecycle, registr
 	life.inputs.Add(1)
 	go func() {
 		defer life.inputs.Done()
-		fileInWorker(file, outputs, life.ctx, registry)
+		fileInWorker(file, outputs, life.finish, registry)
 	}()
 }
 
-// fileInWorker - tails one path until ctx is done, then delivers what is already
-// written, flushes what is still assembling, and returns. If shutdown aborts it
-// first, it abandons the rest and returns at once.
-func fileInWorker(file FlingInFile, outputs *router, ctx context.Context, registry *fileRegistry) {
+// fileInWorker - tails one path until finish is closed, then delivers what is
+// already written, flushes what is still assembling, and returns. If shutdown
+// aborts it first, it abandons the rest and returns at once.
+func fileInWorker(file FlingInFile, outputs *router, finish <-chan struct{}, registry *fileRegistry) {
 	t := newTailer(file.Path, file.ReadFromBeginning, registry)
-	shutdown := ctx.Done()
+	shutdown := finish
 
 	log.Info("tailed log")
 
@@ -936,13 +949,7 @@ func fileInWorker(file FlingInFile, outputs *router, ctx context.Context, regist
 			t.Finish()
 			shutdown = nil
 		case <-outputs.abort:
-			// Shutdown ran out of time for inputs with this one still
-			// delivering. Stop abandons whatever the tailer has not handed
-			// over; anything still assembling is dispatched into the abort,
-			// which drops and counts it.
-			t.Stop()
-			aggregators.retireAll(file, outputs)
-			log.WithFields(log.Fields{"path": file.Path}).Warn("Input aborted by the shutdown deadline; lines not yet read are lost")
+			abortInput(t, aggregators, file, outputs)
 
 			return
 		case line, ok := <-t.Lines:
@@ -950,7 +957,7 @@ func fileInWorker(file FlingInFile, outputs *router, ctx context.Context, regist
 				// Anything still assembling was cut short by the shutdown, not
 				// completed by its own delimiter.
 				aggregators.retireAll(file, outputs)
-				if ctx.Err() == nil {
+				if !isClosed(finish) {
 					log.WithFields(log.Fields{"path": file.Path}).Error("Tailer exited unexpectedly")
 				}
 
@@ -971,6 +978,25 @@ func fileInWorker(file FlingInFile, outputs *router, ctx context.Context, regist
 		case tick := <-flushTick:
 			aggregators.idleFlush(tick, file, outputs)
 		}
+	}
+}
+
+// abortInput - shutdown ran out of time for inputs with this one still
+// delivering. Stop abandons whatever the tailer has not handed over; anything
+// still assembling is dispatched into the abort, which drops and counts it.
+func abortInput(t *tailer, aggregators *sourceAggregators, file FlingInFile, outputs *router) {
+	t.Stop()
+	aggregators.retireAll(file, outputs)
+	log.WithFields(log.Fields{"path": file.Path}).Warn("Input aborted by the shutdown deadline; lines not yet read are lost")
+}
+
+// isClosed reports whether c has been closed
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
 	}
 }
 
