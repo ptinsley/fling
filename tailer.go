@@ -191,6 +191,9 @@ type tailer struct {
 	// changed - a file was rotated in or truncated since the main loop last
 	// looked, so it should read again rather than sleep.
 	changed bool
+	// nextCheck - when the path is next due a look for rotation. One schedule
+	// for the whole tailer, honoured by the main loop and by every send.
+	nextCheck time.Time
 }
 
 // newTailer starts following path. With fromStart false the first open seeks to
@@ -533,6 +536,7 @@ func (t *tailer) open() error {
 // a file read to its old size would otherwise look done. Once finishing,
 // rotation is settled by advanceFinish. It returns false once stopped.
 func (t *tailer) checkCurrent() bool {
+	t.nextCheck = time.Now().Add(t.pollInterval)
 	if !t.finishStarted && t.checkRotation() {
 		return true
 	}
@@ -838,30 +842,35 @@ func (r *fileRegistry) owns(path string) bool {
 	return false
 }
 
-// send hands line to the consumer, returning false once stopped. While the
-// consumer is not receiving it keeps an eye on the path, so each file rotated
-// in is opened while it is there to open; otherwise two rotations during one
-// wait lose the file in between.
+// send hands line to the consumer, returning false once stopped. It keeps an
+// eye on the path on the tailer's one schedule, nextCheck, so each file
+// rotated in is opened while it is there to open; otherwise two rotations
+// during one wait lose the file in between. The schedule spans sends: a
+// consumer taking a line just faster than the poll never blocks one send for
+// a whole interval, and a batch of such sends must not run unchecked.
 func (t *tailer) send(line *tailLine) bool {
-	select {
-	case t.Lines <- line:
-		return true
-	case <-t.stop:
-		return false
-	default:
-	}
-
-	ticker := time.NewTicker(t.pollInterval)
-	defer ticker.Stop()
-
 	for {
+		if !time.Now().Before(t.nextCheck) {
+			t.watchPath()
+		}
+
 		select {
 		case t.Lines <- line:
 			return true
 		case <-t.stop:
 			return false
-		case <-ticker.C:
-			t.watchPath()
+		default:
+		}
+
+		timer := time.NewTimer(time.Until(t.nextCheck))
+		select {
+		case t.Lines <- line:
+			timer.Stop()
+			return true
+		case <-t.stop:
+			timer.Stop()
+			return false
+		case <-timer.C:
 		}
 	}
 }
@@ -870,6 +879,7 @@ func (t *tailer) send(line *tailLine) bool {
 // consumer. Truncation waits for the main loop: rewinding now would discard
 // whatever reader has buffered.
 func (t *tailer) watchPath() {
+	t.nextCheck = time.Now().Add(t.pollInterval)
 	if t.finishStarted {
 		return
 	}

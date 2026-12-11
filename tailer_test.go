@@ -561,6 +561,89 @@ func TestTailerKeepsEveryGenerationRotatedWhileBlocked(t *testing.T) {
 	}
 }
 
+// A consumer that is slow but never stalls - one line every few milliseconds,
+// faster than the poll - never blocks a single send for a whole poll interval.
+// The path must still be checked every poll interval across those sends, or a
+// read batch can run for seconds without a look, and a file rotated in and out
+// again within that time is lost. Here the middle generation is at the path
+// for ten polls while the consumer takes a line every 5ms.
+func TestTailerChecksThePathOnScheduleUnderASlowConsumer(t *testing.T) {
+	const poll = 50 * time.Millisecond
+	path := filepath.Join(t.TempDir(), "app.log")
+	var gen0 []string
+	for i := 0; i < 2000; i++ {
+		gen0 = append(gen0, fmt.Sprintf("gen0-%04d", i))
+	}
+	writeFile(t, path, strings.Join(gen0, "\n")+"\n")
+
+	logs := recordLogs(t, path)
+	tl := startTestTailerWith(t, path, true, poll, testDrainWindow)
+
+	var (
+		mu       sync.Mutex
+		received []*tailLine
+		throttle = true
+	)
+	go func() {
+		for line := range tl.Lines {
+			mu.Lock()
+			if !line.End {
+				received = append(received, line)
+			}
+			slow := throttle
+			mu.Unlock()
+			if slow {
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}()
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(received)
+	}
+	waitCount := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(testLineTimeout)
+		for count() < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("received %d lines within %s, want %d", count(), testLineTimeout, n)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// Well into the first read batch before rotating.
+	waitCount(20)
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "gen1-1\n")
+	time.Sleep(10 * poll) // the operator's schedule: gen1 is at the path this long
+	if err := os.Rename(path, path+".2"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "gen2-1\n")
+	logs.waitFor(t, "Following file", 3)
+
+	mu.Lock()
+	throttle = false
+	mu.Unlock()
+	waitCount(len(gen0) + 2)
+
+	mu.Lock()
+	defer mu.Unlock()
+	seen := map[string]bool{}
+	for _, line := range received {
+		seen[line.Text] = true
+	}
+	for _, want := range []string{"gen1-1", "gen2-1", gen0[len(gen0)-1]} {
+		if !seen[want] {
+			t.Errorf("%q never arrived", want)
+		}
+	}
+}
+
 // A retired file must not stay reachable through the draining list's spare
 // capacity, holding its buffers for the life of the tailer.
 func TestTailerDropsRetiredFiles(t *testing.T) {
