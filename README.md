@@ -45,6 +45,12 @@ fling's own rotation an application that only reopens its logs when it restarts 
 `<file>.old` until then. Lines from the two files can interleave; `multiline` assembles each
 file's records separately. A file truncated in place (`copytruncate`) is read again from the start.
 
+A glob such as `app.log*` matches every name a file is rotated through. Each file is read
+once, by whichever of the glob's tails opened it first; when it turns up under another name,
+it is picked up from the offset already shipped, so a later append ships only the new lines
+and a touch ships nothing. The same file (by inode) smaller than that offset is taken for new
+content and read from the start; one that is larger is assumed to be the same file, grown.
+
 Lines can still be lost in these cases:
 
 - **`copytruncate` regrowth.** If the file is truncated and grows back past where fling had

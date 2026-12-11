@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"container/list"
 	"errors"
 	"fmt"
 	"io"
@@ -499,15 +500,16 @@ func (t *tailer) openCurrent() {
 		t.skipExisting = false
 		t.openErr = ""
 	case errors.Is(err, errFileTaken):
-		// Another tailer of the group has this file, or has shipped it: after
-		// logrotate shifts app.log to app.log.1, the tailer on app.log.1 finds
-		// its sibling's file. Nothing is wrong and nothing is pending here;
-		// keep watching the path for a file of its own, all of which will
-		// have been written since startup.
+		// Another tailer of the group has this file: after logrotate shifts
+		// app.log to app.log.1, the tailer on app.log.1 finds the file its
+		// sibling is draining. Nothing is wrong and nothing is pending here;
+		// keep watching the path - for a file of its own, all of which will
+		// have been written since startup, or for this one once the sibling
+		// has finished with it, picked up where the sibling left off.
 		t.skipExisting = false
 		if msg := err.Error(); msg != t.openErr {
 			t.openErr = msg
-			log.WithFields(log.Fields{"path": t.path}).Info("File at path is already being read under another name, or has shipped; waiting for a new file there")
+			log.WithFields(log.Fields{"path": t.path}).Info("File at path is already being read under another name; waiting for a new file there")
 		}
 	case errors.Is(err, errNotRegular):
 		// A named pipe, a device, a socket: never input, so nothing is pending
@@ -604,21 +606,28 @@ func (t *tailer) open() error {
 		lastRead: time.Now(),
 	}
 	// Claimed by what was opened, not by what the path said a moment ago, and
-	// atomically: a sibling holding this file, or one that has shipped it,
-	// keeps it. Reading it here would ship it twice.
-	if err := t.registry.claim(t, f); err != nil {
+	// atomically: a sibling holding this file keeps it, and one the group has
+	// shipped is picked up where it was shipped to. Reading either from the
+	// start here would ship it twice.
+	resume, err := t.registry.claim(t, f)
+	if err != nil {
 		file.Close()
 
 		return err
 	}
 
-	if t.skipExisting {
-		if f.consumed, err = file.Seek(0, io.SeekEnd); err != nil {
-			t.registry.release(f)
-			file.Close()
+	switch {
+	case t.skipExisting:
+		f.consumed, err = file.Seek(0, io.SeekEnd)
+	case resume > 0:
+		log.WithFields(log.Fields{"path": t.path, "offset": resume}).Info("Resuming a file already shipped under another name from where it was shipped to")
+		f.consumed, err = file.Seek(resume, io.SeekStart)
+	}
+	if err != nil {
+		t.registry.release(f)
+		file.Close()
 
-			return err
-		}
+		return err
 	}
 
 	t.current = f
@@ -863,7 +872,8 @@ func (f *followedFile) resetPartial() {
 func (t *tailer) retire(f *followedFile, shipped bool) bool {
 	defer f.file.Close()
 	if shipped {
-		t.registry.retire(f)
+		// Its unterminated final line, sent below, is in consumed already.
+		t.registry.retire(f, f.consumed)
 	} else {
 		t.registry.release(f)
 	}
@@ -898,9 +908,8 @@ func (t *tailer) closeAll() {
 	}
 }
 
-// errFileTaken - the file belongs to another tailer of the group, or has
-// already been shipped by one.
-var errFileTaken = errors.New("file is already being read under another name, or has shipped")
+// errFileTaken - the file belongs to another tailer of the group.
+var errFileTaken = errors.New("file is already being read under another name")
 
 // registryMaxShipped - how many shipped files a registry remembers. Each is a
 // few dozen bytes. It needs to cover the rotated files a glob still matches,
@@ -912,14 +921,17 @@ const registryMaxShipped = 4096
 // app.log* matches each name a file is rotated to, and logrotate shifts the
 // numbered names along on every rotation, so the same file turns up under
 // name after name. Whichever tailer opened it first owns it until it is
-// retired, and after that it is remembered as shipped; no other tailer in the
-// group reads it, so its content ships once. Every method is a no-op on nil,
-// which a tailer for a single path uses.
+// retired, and after that it is remembered as shipped to the offset it was
+// read to; another tailer of the group that finds it picks it up from there,
+// so its content ships once. Every method is a no-op on nil, which a tailer
+// for a single path uses.
 type fileRegistry struct {
 	mu   sync.Mutex
 	open map[*followedFile]heldFile
-	// shipped - oldest first, at most maxShipped long.
-	shipped    []shippedFile
+	// shipped - each shipped file's element in order, which holds them oldest
+	// first, at most maxShipped of them.
+	shipped    map[fileID]*list.Element
+	order      *list.List
 	maxShipped int
 }
 
@@ -929,41 +941,66 @@ type heldFile struct {
 	owner *tailer
 }
 
-// shippedFile - a file read to the end, as it was then. A file of the same
-// identity whose size or modification time differs is not taken for it: the
-// inode may have been reused for new content, or the file written to since.
+// fileID - a file's identity: what os.SameFile compares, small enough to keep
+// many of.
+type fileID struct{ dev, ino uint64 }
+
+func fileIDOf(info os.FileInfo) (fileID, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fileID{}, false
+	}
+
+	return fileID{dev: uint64(st.Dev), ino: uint64(st.Ino)}, true
+}
+
+// shippedFile - a file the group has finished with, and the offset reading
+// reached: every byte before it has shipped.
 type shippedFile struct {
-	info    os.FileInfo
-	size    int64
-	modTime time.Time
+	id     fileID
+	offset int64
 }
 
 func newFileRegistry() *fileRegistry {
-	return &fileRegistry{open: map[*followedFile]heldFile{}, maxShipped: registryMaxShipped}
+	return &fileRegistry{
+		open:       map[*followedFile]heldFile{},
+		shipped:    map[fileID]*list.Element{},
+		order:      list.New(),
+		maxShipped: registryMaxShipped,
+	}
 }
 
 // claim records f, freshly opened, as owner's - unless another tailer of the
-// group holds the same file, or it matches one already shipped, when it
-// returns errFileTaken. Checking and recording happen under one lock, so two
-// siblings opening the same file at once cannot both win.
-func (r *fileRegistry) claim(owner *tailer, f *followedFile) error {
+// group holds the same file, when it returns errFileTaken. Checking and
+// recording happen under one lock, so two siblings opening the same file at
+// once cannot both win.
+//
+// A file the group has shipped is claimed too, and resume is the offset it
+// was shipped to, where reading picks up: a file touched since ships nothing,
+// one appended to ships only what was appended. Only a file now smaller than
+// that offset is taken for different content - a recycled inode, or one
+// truncated and rewritten - and read from the start, resume 0.
+func (r *fileRegistry) claim(owner *tailer, f *followedFile) (resume int64, err error) {
 	if r == nil {
-		return nil
+		return 0, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	for _, held := range r.open {
 		if held.owner != owner && os.SameFile(held.info, f.info) {
-			return errFileTaken
+			return 0, errFileTaken
 		}
 	}
-	if r.wasShipped(f.info) {
-		return errFileTaken
+	if offset, ok := r.shippedOffset(f.info); ok {
+		r.forget(f.info)
+		if f.info.Size() >= offset {
+			resume = offset
+		}
 	}
 	r.open[f] = heldFile{info: f.info, owner: owner}
 
-	return nil
+	return resume, nil
 }
 
 // release stops holding f without counting it as shipped: the tailer is
@@ -977,37 +1014,54 @@ func (r *fileRegistry) release(f *followedFile) {
 	delete(r.open, f)
 }
 
-// retire stops holding f and remembers it as shipped, as it is now.
-func (r *fileRegistry) retire(f *followedFile) {
+// retire stops holding f and remembers it as shipped up to offset: the bytes
+// reading consumed, not the file's size, which may already include more.
+func (r *fileRegistry) retire(f *followedFile, offset int64) {
 	if r == nil {
 		return
 	}
-	record := shippedFile{info: f.info, size: f.info.Size(), modTime: f.info.ModTime()}
-	if info, err := f.file.Stat(); err == nil {
-		record = shippedFile{info: info, size: info.Size(), modTime: info.ModTime()}
-	}
+	id, ok := fileIDOf(f.info)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.open, f)
-	if len(r.shipped) >= r.maxShipped {
-		n := copy(r.shipped, r.shipped[len(r.shipped)-r.maxShipped+1:])
-		clear(r.shipped[n:])
-		r.shipped = r.shipped[:n]
+	if !ok {
+		return
 	}
-	r.shipped = append(r.shipped, record)
+	r.forget(f.info)
+	r.shipped[id] = r.order.PushBack(shippedFile{id: id, offset: offset})
+	for r.order.Len() > r.maxShipped {
+		oldest := r.order.Front()
+		r.order.Remove(oldest)
+		delete(r.shipped, oldest.Value.(shippedFile).id)
+	}
 }
 
-// wasShipped reports whether info is a file already shipped, unchanged since.
-// The caller holds mu.
-func (r *fileRegistry) wasShipped(info os.FileInfo) bool {
-	for _, s := range r.shipped {
-		if os.SameFile(s.info, info) && s.size == info.Size() && s.modTime.Equal(info.ModTime()) {
-			return true
-		}
+// shippedOffset reports the offset info's file was shipped to, if the group
+// has shipped it. The caller holds mu.
+func (r *fileRegistry) shippedOffset(info os.FileInfo) (int64, bool) {
+	id, ok := fileIDOf(info)
+	if !ok {
+		return 0, false
+	}
+	e, ok := r.shipped[id]
+	if !ok {
+		return 0, false
 	}
 
-	return false
+	return e.Value.(shippedFile).offset, true
+}
+
+// forget drops info's file from the shipped files. The caller holds mu.
+func (r *fileRegistry) forget(info os.FileInfo) {
+	id, ok := fileIDOf(info)
+	if !ok {
+		return
+	}
+	if e, ok := r.shipped[id]; ok {
+		r.order.Remove(e)
+		delete(r.shipped, id)
+	}
 }
 
 // owns reports whether a tailer in the group holds the file at path open.
@@ -1032,7 +1086,9 @@ func (r *fileRegistry) owns(path string) bool {
 }
 
 // taken reports whether the file described by info is not for a new tailer:
-// one in the group holds it, or it has shipped.
+// one in the group holds it, or it has shipped and has nothing past the offset
+// it shipped to. One that has grown since has more to ship, and one that has
+// shrunk is different content.
 func (r *fileRegistry) taken(info os.FileInfo) bool {
 	if r == nil {
 		return false
@@ -1044,8 +1100,9 @@ func (r *fileRegistry) taken(info os.FileInfo) bool {
 			return true
 		}
 	}
+	offset, ok := r.shippedOffset(info)
 
-	return r.wasShipped(info)
+	return ok && info.Size() == offset
 }
 
 // globWatch - which paths a glob watcher has started tailers for, and which it
