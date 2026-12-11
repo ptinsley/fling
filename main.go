@@ -942,6 +942,15 @@ func fileInWorker(file FlingInFile, outputs *router, finish <-chan struct{}, reg
 	}
 
 	for {
+		// Checked on its own first, as router.send does: with a line also
+		// ready the select below would pick it half the time, feeding the
+		// router lines it only drops, turn after turn, before the abort won.
+		if outputs.aborted() {
+			abortInput(t, aggregators, file, outputs)
+
+			return
+		}
+
 		select {
 		case <-shutdown:
 			// Finish rather than Stop: deliver everything written so far,

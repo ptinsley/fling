@@ -1588,6 +1588,55 @@ func TestShutdownCountsFailuresFromRecordsFlushedAfterTheSignal(t *testing.T) {
 	}
 }
 
+// Once the abort fires, a worker must stop at the next turn of its loop rather
+// than keep taking lines only for the router to drop them. With the output full
+// the worker is blocked in its send while the tailer, which has read ahead, is
+// blocked offering it the next line; the abort releases the send (one drop), and
+// then both the abort and that next line are ready. A select alone takes the
+// line half the time, so a trial that drops more than the one event the worker
+// was blocked on is the bug; twenty trials all miss it about once in a million.
+func TestAbortedWorkerTakesNoMoreLines(t *testing.T) {
+	captureLogs(t)
+
+	var backlog strings.Builder
+	for i := 0; i < 50; i++ {
+		fmt.Fprintf(&backlog, "line %d\n", i)
+	}
+
+	for trial := 0; trial < 20; trial++ {
+		path := filepath.Join(t.TempDir(), fmt.Sprintf("backlog-%d.log", trial))
+		if err := os.WriteFile(path, []byte(backlog.String()), 0644); err != nil {
+			t.Fatalf("could not write %s: %v", path, err)
+		}
+
+		life := newLifecycle(context.Background())
+		out := make(chan FlingEvent, 1)
+		channels := map[string]interface{}{"out": out}
+		file := FlingInFile{Path: path, ReadFromBeginning: true, Outputs: []string{"out"}}
+		startFileWorker(file, life.router(channels), life, nil)
+
+		if !waitFor(5*time.Second, func() bool { return len(out) == cap(out) }) {
+			t.Fatalf("trial %d: worker never filled the output channel", trial)
+		}
+
+		close(life.abort)
+		exited := make(chan struct{})
+		go func() {
+			life.inputs.Wait()
+			close(exited)
+		}()
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("trial %d: aborted worker did not exit within 5s", trial)
+		}
+		if dropped := life.dropped.Load(); dropped != 1 {
+			t.Fatalf("trial %d: dropped %d events after the abort, want only the 1 send it was blocked in",
+				trial, dropped)
+		}
+	}
+}
+
 func TestOutputGrace(t *testing.T) {
 	for timeout, want := range map[time.Duration]time.Duration{
 		400 * time.Millisecond: 100 * time.Millisecond,
