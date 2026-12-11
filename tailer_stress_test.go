@@ -27,10 +27,15 @@ import (
 //
 // What the writer may do is limited to what a polling tailer can promise to
 // handle, so a failure is a bug rather than a documented limit:
-//   - Rotations are at least stressRotationGap apart, consumer stalls or not.
-//     A file renamed away within a poll or two of appearing may never be seen
-//     by any polling tailer; one that stays a few polls must be, even while
-//     the tailer is blocked on the consumer.
+//   - A rotation waits until the tailer has logged following the file the
+//     previous one put at the path. A file renamed away before any polling
+//     tailer has looked may never be seen; gating on the tailer's own signal
+//     rather than on elapsed time keeps that out of the workload however
+//     loaded the machine. The tailer still has to notice each rotation while
+//     blocked on a stalled consumer - the consumer stalls regardless - but
+//     the case of a rotation it has no time to notice before the next is
+//     pinned deterministically by TestTailerKeepsEveryGenerationRotatedWhileBlocked
+//     and TestTailerChecksThePathOnScheduleUnderASlowConsumer.
 //   - A late write to a rotated file happens within stressLateWindow of the
 //     rotation, well inside the drain window, as a lagging writer's would.
 //   - A copytruncate happens only once every line written so far has arrived,
@@ -45,10 +50,6 @@ const (
 	// stressLateWindow - how long after a rotation a lagging writer may still
 	// write to the old file. Far inside stressDrainWindow.
 	stressLateWindow = 50 * time.Millisecond
-	// stressRotationGap - the least time between rotations: ten polls, so a
-	// file is at the path long enough to be seen even with scheduling jitter
-	// under -race. It paces the workload; nothing waits on the tailer here.
-	stressRotationGap = 10 * stressPollInterval
 	// stressWaitTimeout bounds every wait on the tailer.
 	stressWaitTimeout = 30 * time.Second
 )
@@ -89,7 +90,9 @@ func TestTailerStress(t *testing.T) {
 type stressConsumer struct {
 	mu       sync.Mutex
 	received []string
-	done     chan struct{}
+	// deliveries - everything delivered, End markers included, in order.
+	deliveries []tailLine
+	done       chan struct{}
 }
 
 func startStressConsumer(tl *tailer, rng *rand.Rand) *stressConsumer {
@@ -97,12 +100,15 @@ func startStressConsumer(tl *tailer, rng *rand.Rand) *stressConsumer {
 	go func() {
 		defer close(c.done)
 		for line := range tl.Lines {
+			c.mu.Lock()
+			c.deliveries = append(c.deliveries, *line)
+			if !line.End {
+				c.received = append(c.received, line.Text)
+			}
+			c.mu.Unlock()
 			if line.End {
 				continue
 			}
-			c.mu.Lock()
-			c.received = append(c.received, line.Text)
-			c.mu.Unlock()
 
 			switch r := rng.Float64(); {
 			case r < 0.0005:
@@ -131,6 +137,12 @@ func (c *stressConsumer) lines() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.received...)
+}
+
+func (c *stressConsumer) all() []tailLine {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]tailLine(nil), c.deliveries...)
 }
 
 // stressWriter is the application writing the log, and the operator rotating
@@ -194,6 +206,7 @@ func (w *stressWriter) mustWrite(file *os.File, data string) {
 func (w *stressWriter) rotate(byDelete bool) {
 	w.t.Helper()
 	old, oldGen := w.current, w.gen
+	following := w.logs.count("Following file")
 
 	if byDelete {
 		if err := os.Remove(w.path); err != nil {
@@ -219,11 +232,9 @@ func (w *stressWriter) rotate(byDelete bool) {
 	}
 	old.Close()
 
-	// The new file stays at the path at least this long before the next
-	// rotation: see the limits at the top of this file.
-	if wait := stressRotationGap - time.Since(rotatedAt); wait > 0 {
-		time.Sleep(wait)
-	}
+	// The new file stays at the path until the tailer has followed it: see the
+	// limits at the top of this file.
+	w.logs.waitFor(w.t, "Following file", following+1)
 }
 
 // copyTruncate empties the file in place once everything written has arrived,
@@ -311,6 +322,46 @@ func runStressScenario(t *testing.T, seed int64) {
 	}
 
 	checkStressDelivery(t, w.written, consumer.lines(), w.ops)
+	checkStressSources(t, consumer.all(), w.ops)
+}
+
+// checkStressSources: what a multiline consumer relies on. Each generation - a
+// file, or a file's content between truncations - arrives under one Source,
+// distinct from every other generation's; and nothing arrives for a Source
+// after its End, which is delivered at most once.
+func checkStressSources(t *testing.T, deliveries []tailLine, ops []string) {
+	t.Helper()
+
+	genSource := map[int]int{}
+	sourceGen := map[int]int{}
+	ended := map[int]bool{}
+	var problems []string
+	for _, line := range deliveries {
+		if ended[line.Source] {
+			problems = append(problems, fmt.Sprintf("%+v after End of Source %d", line, line.Source))
+			continue
+		}
+		if line.End {
+			ended[line.Source] = true
+			continue
+		}
+		var gen, seq int
+		if _, err := fmt.Sscanf(line.Text, "g%d s%d", &gen, &seq); err != nil {
+			continue // reported by checkStressDelivery
+		}
+		if source, ok := genSource[gen]; ok && source != line.Source {
+			problems = append(problems, fmt.Sprintf("generation %d under Sources %d and %d", gen, source, line.Source))
+		}
+		genSource[gen] = line.Source
+		if other, ok := sourceGen[line.Source]; ok && other != gen {
+			problems = append(problems, fmt.Sprintf("Source %d carries generations %d and %d", line.Source, other, gen))
+		}
+		sourceGen[line.Source] = gen
+	}
+
+	if len(problems) > 0 {
+		t.Errorf("%d Source problems, first: %q\nops: %s", len(problems), firstN(problems, 5), strings.Join(ops, ", "))
+	}
 }
 
 // checkStressDelivery: every written line exactly once, nothing unwritten, and

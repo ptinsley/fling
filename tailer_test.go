@@ -288,6 +288,7 @@ func TestTailerFollowsARenameWhileBlocked(t *testing.T) {
 	path := filepath.Join(dir, "app.log")
 	writeFile(t, path, "")
 
+	logs := recordLogs(t, path)
 	tl := startTestTailer(t, path, true)
 
 	var before []string
@@ -297,13 +298,14 @@ func TestTailerFollowsARenameWhileBlocked(t *testing.T) {
 	appendFile(t, path, strings.Join(before, "\n")+"\n")
 
 	// Take one line so the tailer is certainly holding the next, then rotate
-	// while nothing is receiving.
+	// while nothing is receiving, and wait for the tailer to follow the new
+	// file while it is still blocked.
 	expectLines(t, tl, before[0])
 	if err := os.Rename(path, path+".0"); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, path, "after-1\nafter-2\n")
-	time.Sleep(10 * testPollInterval)
+	logs.waitFor(t, "Following file", 2)
 
 	expectLinesUnordered(t, tl, append(before[1:], "after-1", "after-2")...)
 }
