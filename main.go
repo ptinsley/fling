@@ -407,6 +407,9 @@ type router struct {
 	// abort may be nil, which never fires.
 	abort   <-chan struct{}
 	dropped *atomic.Int64
+	// sending - if set, called by send before it offers an event. Only tests
+	// set it, before the router is used.
+	sending func()
 }
 
 // aborted reports whether the abort has fired
@@ -420,6 +423,10 @@ func (r *router) aborted() bool {
 }
 
 func (r *router) send(channel chan FlingEvent, event FlingEvent) {
+	if r.sending != nil {
+		r.sending()
+	}
+
 	// Checked on its own first: a channel with room would otherwise win the
 	// select below half the time, and an aborted input is meant to stop.
 	if r.aborted() {

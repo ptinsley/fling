@@ -1613,10 +1613,26 @@ func TestAbortedWorkerTakesNoMoreLines(t *testing.T) {
 		out := make(chan FlingEvent, 1)
 		channels := map[string]interface{}{"out": out}
 		file := FlingInFile{Path: path, ReadFromBeginning: true, Outputs: []string{"out"}}
-		startFileWorker(file, life.router(channels), life, nil)
+		outputs := life.router(channels)
+		// The first send fills the output; the second is the one the worker
+		// blocks in. The abort must come once it has taken that line - before
+		// then, stopping without a drop is correct, and the trial would test
+		// nothing. From here on any abort is seen by that send: by its own
+		// check, or by the select it blocks in.
+		var sends atomic.Int32
+		inSecondSend := make(chan struct{})
+		outputs.sending = func() {
+			if sends.Add(1) == 2 {
+				close(inSecondSend)
+			}
+		}
+		startFileWorker(file, outputs, life, nil)
 
-		if !waitFor(5*time.Second, func() bool { return len(out) == cap(out) }) {
-			t.Fatalf("trial %d: worker never filled the output channel", trial)
+		select {
+		case <-inSecondSend:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("trial %d: worker never reached its second send (%d sends, output holding %d)",
+				trial, sends.Load(), len(out))
 		}
 
 		close(life.abort)
