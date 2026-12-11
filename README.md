@@ -46,12 +46,13 @@ fling's own rotation an application that only reopens its logs when it restarts 
 file's records separately. A file truncated in place (`copytruncate`) is read again from the start.
 
 A glob such as `app.log*` matches every name a file is rotated through. Each file is read
-once, by whichever of the glob's tails opened it first; when it turns up under another name,
-it is picked up from the offset already shipped, so a later append ships only the new lines
-and a touch ships nothing. The same file (by inode) smaller than that offset is taken for new
-content and read from the start; one that is larger is assumed to be the same file, grown.
-Each glob remembers up to 65,536 finished files (about 6.5 MiB); past that the oldest is
-forgotten, with a warning, and replays if it is renamed to another name the glob matches.
+once, by whichever of the glob's tails opened it first, and once that tail has finished with
+it the glob never reads it again under any name. A glob recognises a file it shipped by its
+inode plus its first bytes (up to 1 KiB): a file with the same inode but different content at
+the start, as when the filesystem reuses a deleted file's inode number, is a new file and is
+read from the start. A file deleted before it was finished is not remembered. Each glob
+remembers up to 65,536 finished files (about 10 MiB); past that the oldest is forgotten, with
+a warning, and replays if it is renamed to another name the glob matches.
 
 Lines can still be lost in these cases:
 
@@ -60,6 +61,9 @@ Lines can still be lost in these cases:
   Prefer rename rotation.
 - **A rotated file written to after 5 minutes of quiet.** A writer that is silent that long
   after the rotation and then writes to the old file is not seen.
+- **Appends to a file a glob has already shipped.** Once a rotated file's drain has ended, lines
+  appended to it are not shipped, even if logrotate later moves it to another name the glob
+  matches: the glob does not tail a file it has shipped again.
 - **Many rotations during a long output outage.** A rotated file stays open until it has
   been read to the end, and during an outage nothing is read. If enough rotations happen
   before outputs recover to exhaust fling's open-file limit, files rotated in after that

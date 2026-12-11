@@ -1608,7 +1608,7 @@ func TestTailerRegistryOwnsAFileWhileItDrains(t *testing.T) {
 	if registry.owns(rotated) {
 		t.Error("registry still owns the rotated file after it was retired")
 	}
-	if !registry.taken(statFile(t, rotated)) {
+	if !registry.taken(rotated) {
 		t.Error("registry does not remember the retired file as shipped")
 	}
 }
@@ -1634,7 +1634,9 @@ func registryFile(t *testing.T, path string) *followedFile {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &followedFile{file: file, info: info}
+	// As if read to the end: a file is remembered as shipped only once it has
+	// shipped something.
+	return &followedFile{file: file, info: info, consumed: info.Size()}
 }
 
 // A file is held by one tailer of a group at a time: a sibling's claim on the
@@ -1650,71 +1652,120 @@ func TestFileRegistryClaimIsExclusive(t *testing.T) {
 	registry := newFileRegistry()
 	a, b := &tailer{}, &tailer{}
 	held := registryFile(t, path)
-	if _, err := registry.claim(a, held); err != nil {
+	if err := registry.claim(a, held); err != nil {
 		t.Fatalf("first claim refused: %v", err)
 	}
-	if _, err := registry.claim(b, registryFile(t, filepath.Join(dir, "app.log.1"))); !errors.Is(err, errFileTaken) {
+	if err := registry.claim(b, registryFile(t, filepath.Join(dir, "app.log.1"))); !errors.Is(err, errFileTaken) {
 		t.Errorf("sibling's claim on the same file: %v, want errFileTaken", err)
 	}
 	again := registryFile(t, path)
-	if _, err := registry.claim(a, again); err != nil {
+	if err := registry.claim(a, again); err != nil {
 		t.Errorf("holder's own second claim refused: %v", err)
 	}
-	if !registry.taken(statFile(t, path)) {
+	if !registry.taken(path) {
 		t.Error("a held file is not taken")
 	}
 
 	registry.release(held)
 	registry.release(again)
-	if registry.taken(statFile(t, path)) {
+	if registry.taken(path) {
 		t.Error("a released file, never shipped, is still taken")
 	}
-	if _, err := registry.claim(b, registryFile(t, path)); err != nil {
+	if err := registry.claim(b, registryFile(t, path)); err != nil {
 		t.Errorf("claim after release refused: %v", err)
 	}
 }
 
-// A retired file has shipped to an offset; it stays taken after its tailer lets
-// go while it has nothing past that offset, so a later rename into a name the
-// glob matches does not ship it again. One that has grown has more to ship and
-// is not taken, and a claim on it resumes at the offset. One smaller than the
-// offset is different content, and a claim on it starts from 0.
+// A retired file is remembered as shipped - by inode and its first bytes - and
+// stays taken after its tailer lets go, so a later rename into a name the glob
+// matches does not ship it again. Appending to it or touching it changes
+// neither, so it stays taken and a sibling's claim is refused. The same inode
+// holding different content, larger or smaller, is a new file: not taken, and
+// a claim on it succeeds and drops the old record.
 func TestFileRegistryRemembersShippedFiles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "content\n")
-	const shippedTo = int64(len("content\n"))
 
 	registry := newFileRegistry()
 	a, b := &tailer{}, &tailer{}
 	f := registryFile(t, path)
-	if _, err := registry.claim(a, f); err != nil {
+	if err := registry.claim(a, f); err != nil {
 		t.Fatal(err)
 	}
-	registry.retire(f, shippedTo)
+	registry.retire(f)
 
 	if registry.owns(path) {
 		t.Error("a retired file is still owned")
 	}
-	if !registry.taken(statFile(t, path)) {
+	if !registry.taken(path) {
 		t.Error("a retired file is not remembered as shipped")
 	}
 
 	appendFile(t, path, "more\n")
-	if registry.taken(statFile(t, path)) {
-		t.Error("a shipped file appended to since is still taken")
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
 	}
-	g := registryFile(t, path)
-	if resume, err := registry.claim(b, g); err != nil || resume != shippedTo {
-		t.Errorf("claim on a shipped file appended to: resume %d, err %v; want %d, nil", resume, err, shippedTo)
+	if !registry.taken(path) {
+		t.Error("a shipped file appended to and touched since is not taken")
 	}
-	registry.retire(g, shippedTo)
+	if err := registry.claim(b, registryFile(t, path)); !errors.Is(err, errFileShipped) {
+		t.Errorf("claim on a shipped file appended to: %v, want errFileShipped", err)
+	}
 
-	writeFile(t, path, "new\n")
-	if registry.taken(statFile(t, path)) {
-		t.Error("a shipped inode now smaller than its offset is still taken")
+	for _, body := range []string{"CONTENT\nand more\n", "c\n"} {
+		rewriteInPlace(t, path, body)
+		if registry.taken(path) {
+			t.Errorf("shipped inode rewritten with %q is still taken", body)
+		}
 	}
-	if resume, err := registry.claim(b, registryFile(t, path)); err != nil || resume != 0 {
-		t.Errorf("claim on a shipped inode with smaller content: resume %d, err %v; want 0, nil", resume, err)
+	if err := registry.claim(b, registryFile(t, path)); err != nil {
+		t.Errorf("claim on a shipped inode with different content: %v, want nil", err)
+	}
+	if n := shippedCount(registry); n != 0 {
+		t.Errorf("registry still remembers %d shipped files after the inode was claimed for new content", n)
+	}
+}
+
+// Only a file that shipped something is remembered: an empty one says nothing
+// about what it will hold, and remembering it would refuse its later content.
+func TestFileRegistryDoesNotRememberAFileThatShippedNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	registry := newFileRegistry()
+	f := registryFile(t, path)
+	if err := registry.claim(&tailer{}, f); err != nil {
+		t.Fatal(err)
+	}
+	registry.retire(f)
+	appendFile(t, path, "later\n")
+	if registry.taken(path) || shippedCount(registry) != 0 {
+		t.Error("a file retired having shipped nothing is remembered as shipped")
+	}
+}
+
+// The fingerprint covers at most fingerprintBytes of the file's start, and
+// only what was shipped: a file that shipped less is matched on that.
+func TestFileRegistryFingerprintsAtMostItsLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	head := strings.Repeat("h", fingerprintBytes)
+	writeFile(t, path, head+"tail\n")
+
+	registry := newFileRegistry()
+	f := registryFile(t, path)
+	if err := registry.claim(&tailer{}, f); err != nil {
+		t.Fatal(err)
+	}
+	registry.retire(f)
+
+	rewriteInPlace(t, path, head+"TAIL\n")
+	if !registry.taken(path) {
+		t.Errorf("a change past the first %d bytes made a shipped file look new", fingerprintBytes)
+	}
+	rewriteInPlace(t, path, "H"+head[1:]+"tail\n")
+	if registry.taken(path) {
+		t.Error("a change in the first bytes did not make a shipped inode look new")
 	}
 }
 
@@ -1740,19 +1791,19 @@ func TestFileRegistryBoundsWhatItRemembers(t *testing.T) {
 		writeFile(t, path, "content\n")
 		paths = append(paths, path)
 		f := registryFile(t, path)
-		if _, err := registry.claim(owner, f); err != nil {
+		if err := registry.claim(owner, f); err != nil {
 			t.Fatal(err)
 		}
-		registry.retire(f, statFile(t, path).Size())
+		registry.retire(f)
 	}
 
 	for _, path := range paths[:2] {
-		if registry.taken(statFile(t, path)) {
+		if registry.taken(path) {
 			t.Errorf("%s, among the oldest, is still remembered past the bound", filepath.Base(path))
 		}
 	}
 	for _, path := range paths[2:] {
-		if !registry.taken(statFile(t, path)) {
+		if !registry.taken(path) {
 			t.Errorf("%s forgotten within the bound", filepath.Base(path))
 		}
 	}
@@ -1766,12 +1817,12 @@ func TestFileRegistryNilIsANoOp(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x")
 	writeFile(t, path, "")
 	f := registryFile(t, path)
-	if _, err := registry.claim(&tailer{}, f); err != nil {
+	if err := registry.claim(&tailer{}, f); err != nil {
 		t.Errorf("nil registry refused a claim: %v", err)
 	}
 	registry.release(f)
-	registry.retire(f, 0)
-	if registry.owns(f.file.Name()) || registry.taken(f.info) {
+	registry.retire(f)
+	if registry.owns(f.file.Name()) || registry.taken(path) {
 		t.Error("nil registry holds something")
 	}
 }
@@ -1821,7 +1872,7 @@ func TestTailerDoesNotOpenAFileASiblingHolds(t *testing.T) {
 
 // Once a rotated file's drain has ended it has shipped. A tailer that later
 // finds it at its path - logrotate shifting it on, long after - must not read
-// it again: it picks it up where it was shipped to, and has nothing to send.
+// it again: it leaves it alone, keeps watching its path, and sends nothing.
 func TestTailerDoesNotReopenAShippedFile(t *testing.T) {
 	dir := t.TempDir()
 	path, path1 := filepath.Join(dir, "app.log"), filepath.Join(dir, "app.log.1")
@@ -1841,7 +1892,7 @@ func TestTailerDoesNotReopenAShippedFile(t *testing.T) {
 	logs1 := recordLogs(t, path1)
 	one := startRegisteredTailer(path1, true, testPollInterval, testDrainWindow, registry)
 	t.Cleanup(one.Stop)
-	logs1.waitFor(t, "Resuming a file already shipped", 1)
+	logs1.waitFor(t, "File at path is already being read, or was shipped", 1)
 	expectNoLine(t, one, 10*testPollInterval)
 }
 
@@ -1891,10 +1942,97 @@ func finishedLines(t *testing.T, registry *fileRegistry, path string) []string {
 	}
 }
 
+// shippedCount reports how many files registry remembers as shipped.
+func shippedCount(registry *fileRegistry) int {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	return len(registry.shipped)
+}
+
+// rewriteInPlace replaces path's content without changing its inode, and
+// checks that it did not.
+func rewriteInPlace(t *testing.T, path, body string) {
+	t.Helper()
+	before := statFile(t, path)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, statFile(t, path)) {
+		t.Fatalf("rewriting %s in place changed its inode", path)
+	}
+}
+
+// A shipped file's inode can come back holding different content: ext4
+// recycles a deleted file's inode number for the next file created. APFS does
+// not recycle inode numbers, so the test simulates reuse by rewriting the
+// shipped file in place - same device and inode, new content. Larger or
+// smaller than what was shipped, it is a new file and is read in full from the
+// start; skipping its head as if it were the shipped file grown loses lines.
+func TestTailerReadsAShippedInodeWithDifferentContentInFull(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"larger", "zzzz\nyyyy\n", []string{"zzzz", "yyyy"}},
+		{"smaller", "z\n", []string{"z"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			registry := newFileRegistry()
+			path1 := shipViaDrain(t, registry, filepath.Join(t.TempDir(), "app.log"))
+			rewriteInPlace(t, path1, test.body)
+
+			if got := newGlobWatch(registry).newPaths([]string{path1}); len(got) != 1 {
+				t.Errorf("glob watcher started %q on a recycled inode with new content, want [%s]", got, path1)
+			}
+			if got := finishedLines(t, registry, path1); strings.Join(got, ",") != strings.Join(test.want, ",") {
+				t.Errorf("a sibling delivered %q from a recycled inode with new content, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+// A shipped file is never tailed again, even if it is written to after its
+// drain ended: a sibling that finds it at its path - logrotate shifting it on
+// - leaves it alone and keeps watching the path, in either read mode, and the
+// glob watcher starts no tailer for it. Nothing in it ships twice; what is
+// appended after the drain is not shipped at all (a documented limit).
+func TestTailerDoesNotRetailAnAppendedShippedFile(t *testing.T) {
+	for _, fromStart := range []bool{true, false} {
+		t.Run(fmt.Sprintf("read_from_beginning=%v", fromStart), func(t *testing.T) {
+			registry := newFileRegistry()
+			path1 := shipViaDrain(t, registry, filepath.Join(t.TempDir(), "app.log"))
+
+			logs1 := recordLogs(t, path1)
+			sibling := startRegisteredTailer(path1, fromStart, testPollInterval, testDrainWindow, registry)
+			t.Cleanup(sibling.Stop)
+			waitForOpen(t, sibling)
+			appendFile(t, path1, "a-2\n")
+
+			expectNoLine(t, sibling, 10*testPollInterval)
+			if got := newGlobWatch(registry).newPaths([]string{path1}); len(got) != 0 {
+				t.Errorf("glob watcher started %q on a shipped file appended to, want nothing", got)
+			}
+			if n := logs1.count("Following file"); n != 0 {
+				t.Errorf("sibling followed the shipped file (%d times), want it left alone", n)
+			}
+			sibling.Finish()
+			expectClosed(t, sibling)
+		})
+	}
+}
+
 // A shipped file touched afterwards - its modification time changed, nothing
-// written - has nothing new to ship. A sibling finding it resumes where it
-// shipped to, and delivers nothing.
-func TestTailerResumesATouchedShippedFile(t *testing.T) {
+// written - is the same shipped file. A sibling does not open it, and the glob
+// watcher skips it.
+func TestTailerDoesNotRetailATouchedShippedFile(t *testing.T) {
 	registry := newFileRegistry()
 	path1 := shipViaDrain(t, registry, filepath.Join(t.TempDir(), "app.log"))
 	later := time.Now().Add(time.Hour)
@@ -1902,33 +2040,63 @@ func TestTailerResumesATouchedShippedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if got := newGlobWatch(registry).newPaths([]string{path1}); len(got) != 0 {
+		t.Errorf("glob watcher started %q on a shipped file that was only touched, want nothing", got)
+	}
+	logs1 := recordLogs(t, path1)
 	if got := finishedLines(t, registry, path1); len(got) != 0 {
 		t.Errorf("a sibling delivered %q from a shipped file that was only touched, want nothing", got)
 	}
-}
-
-// A shipped file written to afterwards ships only what was written.
-func TestTailerResumesAnAppendedShippedFile(t *testing.T) {
-	registry := newFileRegistry()
-	path1 := shipViaDrain(t, registry, filepath.Join(t.TempDir(), "app.log"))
-	appendFile(t, path1, "a-2\n")
-
-	if got := finishedLines(t, registry, path1); strings.Join(got, ",") != "a-2" {
-		t.Errorf("a sibling delivered %q from a shipped file appended to, want only [a-2]", got)
+	if n := logs1.count("Following file"); n != 0 {
+		t.Errorf("sibling followed a shipped file that was only touched (%d times), want it left alone", n)
 	}
 }
 
-// The same inode smaller than the offset it shipped to cannot be the same
-// content: a recycled inode, or a file truncated and rewritten. It is read from
-// the start.
-func TestTailerReadsAShippedInodeWithSmallerContentFromTheStart(t *testing.T) {
-	registry := newFileRegistry()
-	path1 := shipViaDrain(t, registry, filepath.Join(t.TempDir(), "app.log"))
-	writeFile(t, path1, "z\n")
+// A file deleted while it was being read has no name a glob could find it by
+// again, so it is not remembered as shipped - neither when its drain ends nor
+// when its tailer exits holding it. Remembering it would only spend the bound,
+// and could mistake a later file given its recycled inode for it.
+func TestTailerDoesNotRecordADeletedFileAsShipped(t *testing.T) {
+	t.Run("drain ended", func(t *testing.T) {
+		dir := t.TempDir()
+		path, path1 := filepath.Join(dir, "app.log"), filepath.Join(dir, "app.log.1")
+		writeFile(t, path, "a-1\n")
+		registry := newFileRegistry()
+		tl := startRegisteredTailer(path, true, testPollInterval, testShortDrainWindow, registry)
+		t.Cleanup(tl.Stop)
+		old := expectLines(t, tl, "a-1")[0].Source
 
-	if got := finishedLines(t, registry, path1); strings.Join(got, ",") != "z" {
-		t.Errorf("a sibling delivered %q from a shipped inode with new, smaller content, want [z]", got)
-	}
+		if err := os.Rename(path, path1); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, path, "")
+		if err := os.Remove(path1); err != nil {
+			t.Fatal(err)
+		}
+		expectEnd(t, tl, old)
+		if n := shippedCount(registry); n != 0 {
+			t.Errorf("registry remembers %d shipped files after the only retired one was deleted, want 0", n)
+		}
+	})
+
+	t.Run("tailer exited", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "app.log")
+		writeFile(t, path, "a-1\n")
+		registry := newFileRegistry()
+		logs := recordLogs(t, path)
+		tl := startRegisteredTailer(path, true, testPollInterval, time.Hour, registry)
+		t.Cleanup(tl.Stop)
+		expectLines(t, tl, "a-1")
+
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		logs.waitFor(t, "File rotated", 1)
+		tl.Stop()
+		if n := shippedCount(registry); n != 0 {
+			t.Errorf("registry remembers %d shipped files after its tailer exited holding only a deleted one, want 0", n)
+		}
+	})
 }
 
 // When a glob's tailers finish at shutdown, one may exit before a sibling has
@@ -2101,7 +2269,7 @@ func TestGlobWatchAsksTheRegistryAgainForASkippedPath(t *testing.T) {
 
 	registry := newFileRegistry()
 	f := registryFile(t, path)
-	if _, err := registry.claim(&tailer{}, f); err != nil {
+	if err := registry.claim(&tailer{}, f); err != nil {
 		t.Fatal(err)
 	}
 	watch := newGlobWatch(registry)
