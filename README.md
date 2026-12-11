@@ -110,7 +110,7 @@ Fling is configured with a JSON file. The top-level structure has three sections
 | `outputs` | []string | List of output names to send lines to |
 | `injections` | []object | Fields to inject into every log line (see below) |
 | `multiline` | object | Join records that span several lines into one event (see [Multi-line Records](#multi-line-records)). Omit for one-event-per-line. |
-| `max_line_bytes` | int | Longest line shipped whole (default and maximum 983040, 960 KiB, so a line always fits a default 1 MiB NATS message). Not allowed with `multiline`, whose `max_bytes` is the line limit for that input. See [Long lines](#long-lines). |
+| `max_line_bytes` | int | Longest line shipped whole (default and maximum 983040, 960 KiB, sized so an ordinary line fits a default 1 MiB NATS message). Not allowed with `multiline`, whose `max_bytes` is the line limit for that input. See [Long lines](#long-lines). |
 
 ### Long lines
 
@@ -124,9 +124,12 @@ minimal event instead: `message` holds the raw cut-off text, alongside the flag,
 `fling.source` and the input's injections.
 
 The limit defaults to 960 KiB, and that is also the most either setting accepts: a larger value
-fails at startup. 960 KiB leaves 64 KiB of a 1 MiB message for the JSON fling wraps around a
-line, so no configuration can produce a line that does not fit a default NATS message (and it
-is a tenth of Pub/Sub's 10 MB limit).
+fails at startup. It bounds the raw line, and is sized so that an ordinary line, wrapped in its
+event, fits a default 1 MiB NATS message with 64 KiB to spare (and it is a tenth of Pub/Sub's
+10 MB limit). It is not a guarantee on the encoded event: JSON escaping can make the encoded
+text larger than the raw line (a `"`, `\` or control character grows), and a multiline record
+can exceed `max_bytes` by the line that crossed it. An output with a hard size limit still
+checks the encoded event itself.
 
 On a `multiline` input the limit is `max_bytes`, so a cut line always fills its record: the
 record carrying it is flagged `line_truncated`, and the continuation lines after it arrive as
