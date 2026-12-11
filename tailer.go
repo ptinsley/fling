@@ -406,7 +406,9 @@ func (t *tailer) advanceFinish() {
 		} else {
 			t.openCurrent()
 		}
-		t.reconciled = t.current != nil || !t.openFailed
+		// A path check that failed (statErr) has not shown the current file
+		// is still the one at the path: a rotation could be hiding behind it.
+		t.reconciled = t.statErr == "" && (t.current != nil || !t.openFailed)
 	}
 
 	for _, f := range t.files() {

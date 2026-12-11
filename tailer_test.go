@@ -1175,6 +1175,43 @@ func TestTailerKeepsItsFileThroughATransientStatError(t *testing.T) {
 	}
 }
 
+// A finish must not trust a path check that failed. With the directory hidden
+// the path cannot be statted, which says nothing about whether the file there
+// is still the one open; the finish keeps checking until it can tell, and a
+// file rotated in meanwhile is read. The rotation is made through the working
+// directory, which needs no search permission on the hidden parent.
+func TestTailerFinishRetriesAFailedPathCheck(t *testing.T) {
+	requirePermissions(t)
+	base := t.TempDir()
+	dir := filepath.Join(base, "logs")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "app.log")
+	writeFile(t, path, "old-1\n")
+
+	logs := recordLogs(t, path)
+	tl := startTestTailer(t, path, true)
+	expectLines(t, tl, "old-1")
+
+	t.Chdir(dir)
+	chmod(t, base, 0)
+	t.Cleanup(func() { os.Chmod(base, 0755) })
+	logs.waitFor(t, "Couldn't check tailed path", 1)
+	tl.Finish()
+
+	if err := os.Rename("app.log", "app.log.0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("app.log", []byte("new-1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	chmod(t, base, 0755)
+
+	expectLines(t, tl, "new-1")
+	expectClosed(t, tl)
+}
+
 // In tail mode only the content present at startup is skipped. A first open
 // that fails for a reason other than the file not existing - here EACCES - must
 // still skip it once the open succeeds, not replay the whole file.
