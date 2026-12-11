@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -194,8 +195,11 @@ func expectNoLine(t *testing.T, tl *tailer, wait time.Duration) {
 	t.Helper()
 
 	select {
-	case line := <-tl.Lines:
-		t.Fatalf("got unexpected line %q", line.Text)
+	case line, ok := <-tl.Lines:
+		if !ok {
+			t.Fatal("Lines closed while a line was expected to be held back")
+		}
+		t.Fatalf("got unexpected line %+v", line)
 	case <-time.After(wait):
 	}
 }
@@ -702,6 +706,249 @@ func TestTailerFinishPicksUpATruncationJustBefore(t *testing.T) {
 		t.Errorf("content after the truncation shares Source %d with the content before", old)
 	}
 	expectClosed(t, tl)
+}
+
+// The tests above block the tailer in send, so its ordinary loop does the work
+// once the consumer resumes. These two start from a tailer that has read
+// everything and is asleep at EOF, with nothing buffered and no partial line:
+// only the finish itself can notice what changed. The poll interval is longer
+// than the test, so a tailer that went back to sleep instead of reading what
+// it had just found would time out.
+
+// startSleepyTailer starts a tailer that polls once an hour and reports each
+// time it goes to sleep with everything read.
+func startSleepyTailer(t *testing.T, path string) (*tailer, <-chan struct{}) {
+	t.Helper()
+
+	asleep := make(chan struct{}, 1)
+	tl := newTailerState(path, true, time.Hour, time.Hour, nil)
+	tl.asleep = func() {
+		select {
+		case asleep <- struct{}{}:
+		default:
+		}
+	}
+	tl.start()
+	t.Cleanup(tl.Stop)
+
+	return tl, asleep
+}
+
+// waitAsleep waits for the tailer to go to sleep with everything read.
+func waitAsleep(t *testing.T, asleep <-chan struct{}) {
+	t.Helper()
+
+	select {
+	case <-asleep:
+	case <-time.After(testLineTimeout):
+		t.Fatalf("tailer did not go to sleep within %s", testLineTimeout)
+	}
+}
+
+func TestTailerFinishPicksUpATruncationWhileIdle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "a fairly long line 1\na fairly long line 2\n")
+
+	tl, asleep := startSleepyTailer(t, path)
+	old := expectLines(t, tl, "a fairly long line 1", "a fairly long line 2")[0].Source
+	waitAsleep(t, asleep)
+
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, path, "after\n")
+	tl.Finish()
+
+	expectEnd(t, tl, old)
+	if got := expectLines(t, tl, "after")[0]; got.Source == old {
+		t.Errorf("content after the truncation shares Source %d with the content before", old)
+	}
+	expectClosed(t, tl)
+}
+
+func TestTailerFinishPicksUpAFileRotatedInWhileIdle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "old-1\n")
+
+	tl, asleep := startSleepyTailer(t, path)
+	expectLines(t, tl, "old-1")
+	waitAsleep(t, asleep)
+
+	if err := os.Rename(path, path+".0"); err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, path+".0", "old-2\n")
+	writeFile(t, path, "new-1\n")
+	tl.Finish()
+
+	expectLinesUnordered(t, tl, "old-2", "new-1")
+	expectClosed(t, tl)
+}
+
+// A finish that cannot open the file rotated in - here EACCES - must not give
+// up on it: it keeps trying until the open succeeds (or shutdown's own
+// deadline stops the tailer), rather than closing Lines with that file unread.
+func TestTailerFinishRetriesAReplacementItCannotOpen(t *testing.T) {
+	requirePermissions(t)
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "old-1\n")
+
+	logs := recordLogs(t, path)
+	tl := startTestTailer(t, path, true)
+	expectLines(t, tl, "old-1")
+
+	if err := os.Rename(path, path+".0"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "new-1\n")
+	chmod(t, path, 0)
+	logs.waitFor(t, "Couldn't open file to tail", 1)
+	tl.Finish()
+
+	expectNoLine(t, tl, 10*testPollInterval)
+	chmod(t, path, 0644)
+
+	expectLines(t, tl, "new-1")
+	expectClosed(t, tl)
+}
+
+// Finish takes its snapshot at the next line boundary, even in the middle of a
+// read batch, not after up to tailReadBatch more lines. Here it is seen while
+// the tailer is blocked handing over line 1; by the time line 2 has been
+// received the snapshot is certainly taken, so lines appended then are past
+// it and are not waited for.
+func TestTailerFinishSnapshotsMidBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	var before []string
+	for i := 0; i < 300; i++ {
+		before = append(before, fmt.Sprintf("before-%03d", i))
+	}
+	writeFile(t, path, strings.Join(before, "\n")+"\n")
+
+	tl := startTestTailerWith(t, path, true, time.Hour, time.Hour)
+	expectLines(t, tl, before[0])
+	tl.Finish()
+	expectLines(t, tl, before[1], before[2])
+
+	var after []string
+	for i := 0; i < 300; i++ {
+		after = append(after, fmt.Sprintf("after-%03d", i))
+	}
+	appendFile(t, path, strings.Join(after, "\n")+"\n")
+
+	expectLines(t, tl, before[3:]...)
+	expectClosed(t, tl)
+}
+
+// A finishing file is done once reading reaches its target with no line
+// crossing it still open - and only once it has a target at all. A line that
+// crosses the target and keeps growing cannot hold the finish open: at the cap
+// its start ships as Truncated, and a file discarding the rest of such a line
+// is done once it reaches its target.
+func TestFollowedFileFinishedAtItsTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		consumed   int64
+		partial    int
+		discarding bool
+		noTarget   bool
+		want       bool
+	}{
+		{"at target, nothing pending", 10, 0, false, false, true},
+		{"line crossing the target still open", 20, 15, false, false, false},
+		{"discarding a truncated line past the target", 20, 0, true, false, true},
+		{"discarding a truncated line short of the target", 8, 0, true, false, false},
+		{"short of the target", 8, 0, false, false, false},
+		{"no target taken yet", 10, 0, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &followedFile{
+				target:     10,
+				hasTarget:  !tc.noTarget,
+				consumed:   tc.consumed,
+				partial:    []byte(strings.Repeat("p", tc.partial)),
+				discarding: tc.discarding,
+			}
+			if got := f.finished(); got != tc.want {
+				t.Errorf("finished() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// endlessLines is a reader that never reaches EOF, so a read batch over it
+// ends full rather than at EOF.
+type endlessLines struct{}
+
+func (endlessLines) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = "l\n"[i%2]
+	}
+
+	return len(p), nil
+}
+
+// A read error clears with the first read that succeeds, not only once reading
+// reaches EOF: a file busy enough never to reach EOF must not stay failed.
+func TestTailerClearsAReadErrorOnAnySuccessfulRead(t *testing.T) {
+	tl := newTailerState(filepath.Join(t.TempDir(), "app.log"), true, testPollInterval, testDrainWindow, nil)
+	go func() {
+		for range tl.Lines {
+		}
+	}()
+	defer close(tl.Lines)
+
+	f := &followedFile{reader: bufio.NewReader(endlessLines{}), readErr: "an earlier failure"}
+	if res, ok := tl.read(f); !ok || res != readBatchFull {
+		t.Fatalf("read = %v, %v; want a full batch", res, ok)
+	}
+	if f.readErr != "" {
+		t.Errorf("readErr still %q after a successful read", f.readErr)
+	}
+}
+
+// Handing over a truncated line can block. A draining file must not then be
+// judged at EOF by the read made before that wait: a late write during it
+// would be left unread when the file is retired.
+func TestTailerDoesNotRetireOnAnEOFSeenBeforeABlockedSend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	const drain = 200 * time.Millisecond
+	tl := startCappedTailer(t, path, 16, testPollInterval, drain)
+
+	lateWriter, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lateWriter.Close()
+
+	appendFile(t, path, "early\n")
+	old := expectLines(t, tl, "early")[0].Source
+	if err := os.Rename(path, path+".0"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "new\n")
+	expectLines(t, tl, "new")
+
+	// 20 bytes with no newline: the first 16 ship truncated, a send that
+	// blocks because nothing is receiving, and the read that found them also
+	// found EOF.
+	if _, err := lateWriter.WriteString(strings.Repeat("y", 20)); err != nil {
+		t.Fatal(err)
+	}
+	// Outlast the drain window while blocked, then end that line and write
+	// another.
+	time.Sleep(3 * drain)
+	if _, err := lateWriter.WriteString("late\nnext\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	expectRun(t, tl, 'y', 16, true)
+	if got := expectWhole(t, tl, "next")[0]; got.Source != old {
+		t.Errorf("next came from Source %d, want the old file's %d", got.Source, old)
+	}
+	expectEnd(t, tl, old)
 }
 
 // A file that is written continuously never reaches EOF. Finish still

@@ -93,14 +93,23 @@ type followedFile struct {
 	atEOF bool
 	// target - once finishing, the offset this file must be read to: its size
 	// when the finish began, or when it was discovered during the finish.
-	target int64
+	// hasTarget - target has been taken; until then the file is not done.
+	target    int64
+	hasTarget bool
+	// statErr - the last error reported statting the open descriptor.
+	statErr string
 }
 
 // finished reports whether a finishing tailer is done with f: read to its
 // target, finishing any line that crosses it, or to EOF if the file has shrunk
-// since. A file failing to read is not done, whatever its offset says.
+// since. A file with no target yet, or failing to read, is not done, whatever
+// its offset says.
+//
+// A line crossing the target cannot hold this off for long: one that keeps
+// growing reaches the cap, its start ships as Truncated, and the rest is
+// discarded with nothing left in partial.
 func (f *followedFile) finished() bool {
-	if f.readErr != "" {
+	if f.readErr != "" || !f.hasTarget {
 		return false
 	}
 
@@ -147,6 +156,9 @@ type tailer struct {
 	// firstOpenAttempted - closed once the first attempt to open the path has
 	// completed, whether or not it succeeded. Only tests wait on it.
 	firstOpenAttempted chan struct{}
+	// asleep - if set, called each time the tailer goes to sleep with every
+	// file at EOF. Only tests set it, before start.
+	asleep func()
 
 	// Owned by the run goroutine.
 	current    *followedFile
@@ -162,9 +174,19 @@ type tailer struct {
 	// problem is logged when it starts rather than on every poll.
 	openErr string
 	statErr string
-	// finishStarted - Finish has been seen and the path reconciled. From here
-	// the set of files is fixed but for truncation, and each has a target.
+	// openFailed - the last attempt to open the path failed for a reason
+	// other than there being nothing there.
+	openFailed bool
+	// finishStarted - Finish has been seen. From here the tailer works toward
+	// closing Lines rather than following the path.
 	finishStarted bool
+	// reconciled - finishing, and the path has been checked: a file rotated in
+	// is open, so the set of files is fixed but for truncation. Until then it
+	// is retried on every pass.
+	reconciled bool
+	// changed - a file was rotated in or truncated since the main loop last
+	// looked, so it should read again rather than sleep.
+	changed bool
 }
 
 // newTailer starts following path. With fromStart false the first open seeks to
@@ -257,24 +279,22 @@ func (t *tailer) run() {
 		if !t.finishStarted && t.finishing() {
 			t.beginFinish()
 		}
-		if t.current == nil && !t.finishStarted {
+		if t.finishStarted {
+			t.advanceFinish()
+		} else if t.current == nil {
 			t.openCurrent()
 		}
 
 		// idle - no file has more to read right now, so sleep before the next
 		// pass.
 		idle := true
-		// atEOF - the file read as current reached EOF, so nothing is buffered
-		// that a rewind after truncation would discard.
-		current, atEOF := t.current, false
 
-		if current != nil {
-			res, ok := t.read(current)
+		if t.current != nil {
+			res, ok := t.read(t.current)
 			if !ok {
 				return
 			}
 			idle = idle && res != readBatchFull
-			atEOF = res == readAtEOF
 		}
 
 		// Any send can rotate files into the list or re-adopt one out of it
@@ -300,9 +320,17 @@ func (t *tailer) run() {
 		}
 
 		if t.current != nil {
-			if !t.checkCurrent(atEOF && t.current == current) {
+			if !t.checkCurrent() {
 				return
 			}
+		}
+		if t.changed {
+			// A file rotated in or truncated during this pass - here, while
+			// blocked in a send, or reconciling a finish - has content to
+			// read now. Waiting a poll for it would only delay it, and while
+			// finishing, delay the exit.
+			t.changed = false
+			idle = false
 		}
 
 		if t.finishStarted && t.allFinished() {
@@ -318,35 +346,61 @@ func (t *tailer) run() {
 	}
 }
 
-// beginFinish reconciles the path - a rotation since it was last checked moves
-// the current file to draining and opens the new one, and a missing current
-// file gets one last try - and then gives every file its target. Whatever was
-// learned about EOF before now is forgotten: the path's state is decided again
-// on the next read.
+// beginFinish starts the finish once Finish has been seen. Whatever was learned
+// about EOF before now is forgotten - each file's state is decided again on
+// its next read - and the path is reconciled and targets taken straight away.
 func (t *tailer) beginFinish() {
 	t.finishStarted = true
+	for _, f := range t.files() {
+		f.atEOF = false
+	}
+	t.advanceFinish()
+}
 
-	if t.current != nil {
-		t.checkRotation()
-	} else {
-		t.openCurrent()
+// advanceFinish does whatever setting up of the finish is still outstanding.
+// First the path is reconciled: a rotation since it was last checked moves the
+// current file to draining and opens the new one, and a missing current file
+// gets another try. Then each file without a target gets one.
+//
+// Either can fail - the file rotated in cannot be opened yet, a descriptor
+// cannot be statted - and is then retried on every pass rather than given up
+// on, since the work it stands for is not done. Shutdown's own deadline bounds
+// how long that goes on.
+func (t *tailer) advanceFinish() {
+	if !t.reconciled {
+		if t.current != nil {
+			t.checkRotation()
+		} else {
+			t.openCurrent()
+		}
+		t.reconciled = t.current != nil || !t.openFailed
 	}
 
 	for _, f := range t.files() {
-		f.target = finishTarget(f)
-		f.atEOF = false
+		if !f.hasTarget {
+			t.takeTarget(f)
+		}
 	}
 }
 
-// finishTarget is f's size now, or what has been taken into its buffer if that
-// is more - a truncated file's buffered lines still count.
-func finishTarget(f *followedFile) int64 {
-	target := f.consumed + int64(f.reader.Buffered())
-	if info, err := f.file.Stat(); err == nil && info.Size() > target {
-		target = info.Size()
-	}
+// takeTarget sets f's target to its size now, or to what has been taken into
+// its buffer if that is more - a truncated file's buffered lines still count.
+// If the descriptor cannot be statted, f is left without a target to try again.
+func (t *tailer) takeTarget(f *followedFile) {
+	info, err := f.file.Stat()
+	if err != nil {
+		if msg := err.Error(); msg != f.statErr {
+			f.statErr = msg
+			log.WithFields(log.Fields{"path": t.path, "error": err}).Warn("Couldn't stat tailed file to finish it, retrying")
+		}
+		f.hasTarget = false
 
-	return target
+		return
+	}
+	f.statErr = ""
+
+	f.target = max(f.consumed+int64(f.reader.Buffered()), info.Size())
+	f.hasTarget = true
 }
 
 // doneWith reports whether f needs no more reading: only ever once finishing.
@@ -355,6 +409,9 @@ func (t *tailer) doneWith(f *followedFile) bool {
 }
 
 func (t *tailer) allFinished() bool {
+	if !t.reconciled {
+		return false
+	}
 	for _, f := range t.files() {
 		if !f.finished() {
 			return false
@@ -396,6 +453,7 @@ func (t *tailer) openCurrent() {
 		close(t.firstOpenAttempted)
 	}
 
+	t.openFailed = false
 	switch {
 	case err == nil:
 		t.skipExisting = false
@@ -406,6 +464,7 @@ func (t *tailer) openCurrent() {
 		t.skipExisting = false
 		t.openErr = ""
 	default:
+		t.openFailed = true
 		if msg := err.Error(); msg != t.openErr {
 			t.openErr = msg
 			log.WithFields(log.Fields{"path": t.path, "error": err}).Error("Couldn't open file to tail")
@@ -466,16 +525,16 @@ func (t *tailer) open() error {
 // checkCurrent compares the current file with what is at the path now. A
 // rotated file moves to the draining list and the new one is opened; a
 // truncated one is read again from the start. Truncation is only looked for
-// once the file is at EOF, with nothing buffered that a rewind would discard.
-// Once finishing, rotation was settled when the finish began. It returns false
-// once stopped.
-func (t *tailer) checkCurrent(atEOF bool) bool {
-	f := t.current
-
-	if !t.finishStarted && t.checkRotation() == nil {
+// with nothing buffered that a rewind would discard - finishing included, where
+// a file read to its old size would otherwise look done. Once finishing,
+// rotation is settled by advanceFinish. It returns false once stopped.
+func (t *tailer) checkCurrent() bool {
+	if !t.finishStarted && t.checkRotation() {
 		return true
 	}
-	if !atEOF {
+
+	f := t.current
+	if f.reader.Buffered() > 0 {
 		return true
 	}
 
@@ -492,9 +551,8 @@ func (t *tailer) checkCurrent(atEOF bool) bool {
 // checkRotation looks at the path. If the current file is no longer there it
 // moves to the draining list and whatever is there now is opened straight away:
 // while the consumer is blocked this may be the only look the tailer gets
-// before that file is rotated away too. It returns what is at the path when
-// that is still the current file, and nil otherwise.
-func (t *tailer) checkRotation() os.FileInfo {
+// before that file is rotated away too. It reports whether that happened.
+func (t *tailer) checkRotation() bool {
 	f := t.current
 
 	current, err := os.Stat(t.path)
@@ -507,12 +565,12 @@ func (t *tailer) checkRotation() os.FileInfo {
 			log.WithFields(log.Fields{"path": t.path, "error": err}).Warn("Couldn't check tailed path for rotation, keeping the current file")
 		}
 
-		return nil
+		return false
 	}
 	t.statErr = ""
 
 	if err == nil && os.SameFile(f.info, current) {
-		return current
+		return false
 	}
 
 	// Renamed away or deleted: nothing more reaches this file through the
@@ -520,10 +578,11 @@ func (t *tailer) checkRotation() os.FileInfo {
 	log.WithFields(log.Fields{"path": t.path}).Info("File rotated, draining the old file while following the new one")
 	f.lastRead = time.Now()
 	t.draining = append(t.draining, f)
+	t.changed = true
 	t.current = nil
 	t.openCurrent()
 
-	return nil
+	return true
 }
 
 // restartTruncated reads a truncated file again from the start. What was there
@@ -532,11 +591,14 @@ func (t *tailer) checkRotation() os.FileInfo {
 // lines from after. It returns false once stopped.
 func (t *tailer) restartTruncated(f *followedFile) bool {
 	log.WithFields(log.Fields{"path": t.path}).Info("File truncated, reading from the start")
+	t.changed = true
 
 	if _, err := f.file.Seek(0, io.SeekStart); err != nil {
 		// Can't rewind this handle: end it, and reopen the path from the start.
 		log.WithFields(log.Fields{"path": t.path, "error": err}).Warn("Couldn't rewind truncated file, reopening it")
 		t.current = nil
+		// Finishing or not, the path needs opening again.
+		t.reconciled = false
 
 		return t.retire(f)
 	}
@@ -553,7 +615,7 @@ func (t *tailer) restartTruncated(f *followedFile) bool {
 	t.nextSource++
 	if t.finishStarted {
 		// New content found while finishing: read what is there now.
-		f.target = finishTarget(f)
+		t.takeTarget(f)
 	}
 
 	if hasPartial && !t.send(&tailLine{Text: text, Time: time.Now(), Source: oldSource}) {
@@ -575,6 +637,11 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 	f.atEOF = false
 
 	for sent := 0; sent < tailReadBatch; {
+		// A line boundary is a safe point to take up a finish: its snapshot
+		// should be of the moment it was asked for, not up to a batch later.
+		if !t.finishStarted && t.finishing() {
+			t.beginFinish()
+		}
 		if t.doneWith(f) {
 			return readDone, true
 		}
@@ -583,6 +650,12 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 		// returning, however long it is.
 		chunk, err := f.reader.ReadSlice('\n')
 		complete := err == nil
+		if f.readErr != "" && (complete || errors.Is(err, bufio.ErrBufferFull) || errors.Is(err, io.EOF)) {
+			// Any read that succeeds ends the failure, not only one reaching
+			// EOF: a busy file may not reach EOF for a long time.
+			f.readErr = ""
+			log.WithFields(log.Fields{"path": t.path}).Info("Reading tailed file again")
+		}
 		if len(chunk) > 0 {
 			f.lastRead = time.Now()
 			f.consumed += int64(len(chunk))
@@ -611,6 +684,10 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 			}
 			sent++
 
+			// Read again even if this read hit EOF: the send may have blocked
+			// for any length of time, and an EOF from before it says nothing
+			// about now. A draining file judged at EOF on it could be retired
+			// with a late write unread.
 			continue
 		}
 
@@ -625,11 +702,8 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 		case errors.Is(err, bufio.ErrBufferFull):
 			// Mid-line with reader's buffer full; the line continues.
 		case errors.Is(err, io.EOF):
+			// Nothing was sent since this read, so the EOF is current.
 			f.atEOF = true
-			if f.readErr != "" {
-				f.readErr = ""
-				log.WithFields(log.Fields{"path": t.path}).Info("Reading tailed file again")
-			}
 
 			return readAtEOF, true
 		default:
@@ -804,6 +878,9 @@ func (t *tailer) watchPath() {
 }
 
 func (t *tailer) sleep() bool {
+	if t.asleep != nil {
+		t.asleep()
+	}
 	timer := time.NewTimer(t.pollInterval)
 	defer timer.Stop()
 
