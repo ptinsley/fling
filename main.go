@@ -925,7 +925,7 @@ func startFileWorker(file FlingInFile, outputs *router, life *lifecycle, registr
 // already written, flushes what is still assembling, and returns. If shutdown
 // aborts it first, it abandons the rest and returns at once.
 func fileInWorker(file FlingInFile, outputs *router, finish <-chan struct{}, registry *fileRegistry) {
-	t := newTailer(file.Path, file.ReadFromBeginning, registry)
+	t := newTailer(file.Path, file.ReadFromBeginning, 0, registry)
 	shutdown := finish
 
 	log.Info("tailed log")

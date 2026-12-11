@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -45,15 +44,15 @@ const (
 	// tailReadBatch - the most lines read from one file before moving to the
 	// next, so a busy file cannot starve the others or delay rotation checks.
 	tailReadBatch = 500
-	// tailMaxLine - the longest line delivered. Bytes with no newline in sight
-	// are delivered in pieces of this size rather than held without limit.
-	//
-	// It is Pub/Sub's limit on a publish request (MaxPublishRequestBytes in
-	// cloud.google.com/go/pubsub/v2), the tightest bound among the outputs. Any
-	// line that could ship whole still does, however large - a big JSON event
-	// split in two is two events no parser accepts - and a longer one could
-	// never be published whole anyway, so holding more of it buys nothing.
-	tailMaxLine = 10_000_000
+	// tailMaxLine - the default line cap: the most of one line delivered, and
+	// so the most of it ever held in memory. A longer line arrives once, as its
+	// first tailMaxLine bytes marked Truncated, and the rest of it up to its
+	// newline is read and discarded. Splitting it into several lines instead
+	// would hand on pieces that are each wrong - a JSON event cut in two is two
+	// events no parser accepts - and multiply one runaway line into many
+	// events. It matches multiline's max_bytes default, the size fling already
+	// bounds an assembled record to.
+	tailMaxLine = 256 << 10
 	// tailKeepBuffer - a line buffer grown past this by a long line is released
 	// once the line is delivered, rather than kept for the life of the file.
 	tailKeepBuffer = 64 << 10
@@ -66,6 +65,9 @@ type tailLine struct {
 	Time   time.Time
 	Source int
 	End    bool
+	// Truncated - the line was longer than the cap, and Text is only its
+	// start; the rest was discarded.
+	Truncated bool
 }
 
 // followedFile - one open file and the read state that belongs to it.
@@ -75,6 +77,9 @@ type followedFile struct {
 	info    os.FileInfo
 	reader  *bufio.Reader
 	partial []byte
+	// discarding - the line being read outgrew the cap and its start has been
+	// sent; everything up to its newline is dropped as it is read.
+	discarding bool
 	// lastRead - when bytes last came from this file; drives the drain window.
 	lastRead time.Time
 	// consumed - the file offset reading has reached: every byte taken out of
@@ -166,8 +171,16 @@ type tailer struct {
 // the end, so content present when fling started is skipped; every later open -
 // a rotated-in file, or a path that did not exist yet - reads from the start,
 // since all of that content is new.
-func newTailer(path string, fromStart bool, registry *fileRegistry) *tailer {
-	return startRegisteredTailer(path, fromStart, tailPollInterval, tailDrainWindow, registry)
+//
+// maxLine is the line cap; zero or less means tailMaxLine.
+func newTailer(path string, fromStart bool, maxLine int, registry *fileRegistry) *tailer {
+	t := newTailerState(path, fromStart, tailPollInterval, tailDrainWindow, registry)
+	if maxLine > 0 {
+		t.maxLine = maxLine
+	}
+	t.start()
+
+	return t
 }
 
 func startTailer(path string, fromStart bool, pollInterval, drainWindow time.Duration) *tailer {
@@ -532,6 +545,7 @@ func (t *tailer) restartTruncated(f *followedFile) bool {
 	text, hasPartial := f.takePartial()
 	f.reader.Reset(f.file)
 	f.consumed = 0
+	f.discarding = false
 	f.readErr = ""
 	f.atEOF = false
 	f.lastRead = time.Now()
@@ -551,8 +565,9 @@ func (t *tailer) restartTruncated(f *followedFile) bool {
 
 // read sends up to tailReadBatch lines from f. An unterminated tail is held
 // back until its newline arrives, so a line caught mid-write is never split in
-// two - unless it outgrows the line cap, when it ships in pieces of that size. It
-// reports why it stopped, and false for ok once stopped.
+// two - unless it outgrows the line cap, when its start ships marked Truncated
+// and the rest is discarded. It reports why it stopped, and false for ok once
+// stopped.
 func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 	if t.doneWith(f) {
 		return readDone, true
@@ -567,30 +582,36 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 		// ReadSlice rather than ReadBytes: ReadBytes gathers a whole line before
 		// returning, however long it is.
 		chunk, err := f.reader.ReadSlice('\n')
+		complete := err == nil
 		if len(chunk) > 0 {
 			f.lastRead = time.Now()
 			f.consumed += int64(len(chunk))
-			f.partial = append(f.partial, chunk...)
+			if f.discarding {
+				// The rest of a truncated line: dropped unbuffered, until its
+				// newline ends it. EOF or an error is still handled below.
+				f.discarding = !complete
+				if complete || errors.Is(err, bufio.ErrBufferFull) {
+					continue
+				}
+			} else {
+				f.partial = append(f.partial, chunk...)
+			}
 		}
-		complete := err == nil
 
-		for {
-			length := len(f.partial)
-			if complete {
-				length-- // the newline is not part of the line
-			}
-			if length <= t.maxLine {
-				break
-			}
+		length := len(f.partial)
+		if complete {
+			length-- // the newline is not part of the line
+		}
+		if length > t.maxLine {
 			text := string(f.partial[:t.maxLine])
-			f.partial = f.partial[:copy(f.partial, f.partial[t.maxLine:])]
-			if cap(f.partial) > tailKeepBuffer {
-				f.partial = bytes.Clone(f.partial)
-			}
-			if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source}) {
+			f.resetPartial()
+			f.discarding = !complete
+			if !t.send(&tailLine{Text: text, Time: time.Now(), Source: f.source, Truncated: true}) {
 				return 0, false
 			}
 			sent++
+
+			continue
 		}
 
 		switch {

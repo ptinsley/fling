@@ -884,19 +884,36 @@ func TestTailerReadoptsAFileMovedAwayAndBack(t *testing.T) {
 	}
 }
 
-// expectRun receives one line and checks it is n copies of c, reporting lengths
-// rather than megabytes of text on failure.
-func expectRun(t *testing.T, tl *tailer, c byte, n int) {
+// expectRun receives one line and checks it is n copies of c and whether it was
+// truncated, reporting lengths rather than kilobytes of text on failure.
+func expectRun(t *testing.T, tl *tailer, c byte, n int, truncated bool) {
 	t.Helper()
 
-	got := receiveLines(t, tl, 1)[0].Text
-	if len(got) != n || strings.Trim(got, string(c)) != "" {
-		t.Fatalf("got a %d-byte line (%.20q...), want %d bytes of %q", len(got), got, n, c)
+	line := receiveLines(t, tl, 1)[0]
+	if len(line.Text) != n || strings.Trim(line.Text, string(c)) != "" {
+		t.Fatalf("got a %d-byte line (%.20q...), want %d bytes of %q", len(line.Text), line.Text, n, c)
+	}
+	if line.Truncated != truncated {
+		t.Fatalf("%d bytes of %q arrived with Truncated %v, want %v", n, c, line.Truncated, truncated)
 	}
 }
 
-// startCappedTailer starts a tailer whose line cap is maxLine rather than
-// tailMaxLine, so cap behaviour can be tested without writing tens of megabytes.
+// expectWhole receives exactly want, in order, none of it truncated.
+func expectWhole(t *testing.T, tl *tailer, want ...string) []*tailLine {
+	t.Helper()
+
+	got := expectLines(t, tl, want...)
+	for _, line := range got {
+		if line.Truncated {
+			t.Fatalf("%q arrived marked Truncated", line.Text)
+		}
+	}
+
+	return got
+}
+
+// startCappedTailer starts a tailer whose line cap is maxLine, so cap
+// behaviour can be tested without writing large lines.
 func startCappedTailer(t *testing.T, path string, maxLine int, poll, drain time.Duration) *tailer {
 	t.Helper()
 
@@ -908,47 +925,67 @@ func startCappedTailer(t *testing.T, path string, maxLine int, poll, drain time.
 	return tl
 }
 
-// Bytes without a newline are not held without limit: past the cap they are
-// delivered as a line of that length, and the rest carries on. The cap here is
-// small and several times the reader's buffer, so a capped line still spans
+// testMaxLine is several times the reader's buffer, so an over-cap line spans
 // many buffer fills, as it does in production.
-func TestTailerCapsALineWithNoNewline(t *testing.T) {
+const testMaxLine = 64 << 10
+
+// A line longer than the cap arrives once, as its first cap bytes marked
+// Truncated; the rest of it is discarded, and the next line is untouched.
+func TestTailerTruncatesALineOverTheCap(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "")
 
-	const maxLine = 64 << 10
-	tl := startCappedTailer(t, path, maxLine, testPollInterval, testDrainWindow)
+	tl := startCappedTailer(t, path, testMaxLine, testPollInterval, testDrainWindow)
 
-	appendFile(t, path, strings.Repeat("x", maxLine+maxLine/2)+"\n")
-	expectRun(t, tl, 'x', maxLine)
-	expectRun(t, tl, 'x', maxLine/2)
-
-	// Unterminated: the capped piece ships now, the remainder waits for its
-	// newline like any partial line.
-	appendFile(t, path, strings.Repeat("y", maxLine+5))
-	expectRun(t, tl, 'y', maxLine)
-	appendFile(t, path, "\n")
-	expectLines(t, tl, "yyyyy")
-
-	// A line of exactly the cap is one line, not the cap and an empty line.
-	appendFile(t, path, strings.Repeat("z", maxLine)+"\nafter\n")
-	expectRun(t, tl, 'z', maxLine)
-	expectLines(t, tl, "after")
+	appendFile(t, path, strings.Repeat("x", 3*testMaxLine+7)+"\nnext\n")
+	expectRun(t, tl, 'x', testMaxLine, true)
+	expectWhole(t, tl, "next")
 }
 
-// The production cap is Pub/Sub's request limit, not something smaller: a large
-// but publishable event - here 3 MiB - arrives as one line.
-func TestTailerDeliversALargeLineWhole(t *testing.T) {
+// An unterminated line that outgrows the cap is truncated as soon as it does,
+// not held without limit; what follows up to its newline is discarded however
+// long it takes to arrive, and the line after it is normal.
+func TestTailerTruncatesAnUnterminatedLineOverTheCap(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	writeFile(t, path, "")
 
-	tl := startTestTailer(t, path, true)
+	tl := startCappedTailer(t, path, testMaxLine, testPollInterval, testDrainWindow)
 
-	const size = 3 << 20
-	appendFile(t, path, strings.Repeat("j", size)+"\n")
-	expectRun(t, tl, 'j', size)
-	if tailMaxLine != 10_000_000 {
-		t.Errorf("tailMaxLine is %d, want Pub/Sub's 10,000,000-byte request limit", tailMaxLine)
+	appendFile(t, path, strings.Repeat("y", testMaxLine+5))
+	expectRun(t, tl, 'y', testMaxLine, true)
+
+	appendFile(t, path, strings.Repeat("y", 2*testMaxLine))
+	expectNoLine(t, tl, 5*testPollInterval)
+	appendFile(t, path, "yyy\nafter\n")
+	expectWhole(t, tl, "after")
+}
+
+// A line of exactly the cap is whole: not truncated, and not followed by an
+// empty line.
+func TestTailerDeliversALineOfExactlyTheCapWhole(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "")
+
+	tl := startCappedTailer(t, path, testMaxLine, testPollInterval, testDrainWindow)
+
+	appendFile(t, path, strings.Repeat("z", testMaxLine)+"\nafter\n")
+	expectRun(t, tl, 'z', testMaxLine, false)
+	expectWhole(t, tl, "after")
+}
+
+// newTailer takes the cap per input; zero or less means the default, which
+// matches multiline's max_bytes default.
+func TestNewTailerLineCap(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct{ given, want int }{{0, tailMaxLine}, {-1, tailMaxLine}, {1000, 1000}} {
+		tl := newTailer(filepath.Join(dir, "app.log"), true, tc.given, nil)
+		tl.Stop()
+		if tl.maxLine != tc.want {
+			t.Errorf("newTailer with cap %d: maxLine %d, want %d", tc.given, tl.maxLine, tc.want)
+		}
+	}
+	if tailMaxLine != 256<<10 {
+		t.Errorf("default cap is %d, want 256 KiB to match multiline max_bytes", tailMaxLine)
 	}
 }
 
