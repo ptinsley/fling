@@ -124,7 +124,11 @@ which fits a default NATS message and is a tenth of Pub/Sub's 10 MB limit.
 
 On a `multiline` input the limit is `max_bytes`, so a cut line always fills its record: the
 record carrying it is flagged `line_truncated`, and the continuation lines after it arrive as
-`multiline_truncated` chunks, as for any record cut at a limit.
+`multiline_truncated` chunks, as for any record cut at a limit. Patterns are matched against
+the kept prefix of a cut line, the only part fling has. A `start_pattern` match there still
+opens a record, but since the line's real end is unknown, `condition_pattern` decides nothing
+for it: a cut line never ends the record before it, never closes a record itself, and joins
+whatever record is being assembled.
 
 ### injections[]
 

@@ -1269,11 +1269,15 @@ func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedE
 // so more than one event can come back at once.
 //
 // truncated says the tailer cut the line at its cap. The event that ends up
-// holding it is flagged line_truncated. Its discarded end is unknown, so nothing
-// its prefix says about how the line ends is evidence: it never closes a record
-// by a condition match, and it always takes the limit path - with the cap equal
-// to MaxBytes it is at the record limit by construction - so the usual drain
-// carries the rest of the record.
+// holding it is flagged line_truncated. Its discarded end is unknown, so a
+// condition_pattern match on its prefix is no evidence either way: a cut line
+// makes no condition-based boundary decision - it neither ends the buffered
+// record before itself (halt_before, continue_through) nor closes a record
+// with itself (halt_with, continue_past). start_pattern, matched on the kept
+// prefix, still opens a record when nothing is buffered. Otherwise the line
+// joins the current record and always takes the limit path - with the cap
+// equal to MaxBytes it is at the record limit by construction - so the usual
+// drain carries the rest of the record.
 func (a *multilineAggregator) addLine(text string, lineTime time.Time, truncated bool) []aggregatedEvent {
 	events := make([]aggregatedEvent, 0, 2)
 
@@ -1286,7 +1290,7 @@ func (a *multilineAggregator) addLine(text string, lineTime time.Time, truncated
 	// record. Requiring one left the drain that limit started running straight
 	// across the boundary, flagging the clean record that follows.
 	opensNext := false
-	if a.mode == multilineModeHaltBefore && a.cond.MatchString(text) {
+	if !truncated && a.mode == multilineModeHaltBefore && a.cond.MatchString(text) {
 		if len(a.buf) > 0 {
 			events = append(events, a.take())
 		}
@@ -1294,7 +1298,7 @@ func (a *multilineAggregator) addLine(text string, lineTime time.Time, truncated
 		opensNext = true
 	}
 
-	if len(a.buf) > 0 && !a.continues(text) {
+	if !truncated && len(a.buf) > 0 && !a.continues(text) {
 		events = append(events, a.take())
 	}
 
@@ -1386,7 +1390,9 @@ func (a *multilineAggregator) appendLine(text string, lineTime time.Time, trunca
 	a.buf = append(a.buf, text)
 	a.bytes += len(text)
 	a.lastAppend = lineTime
-	a.lastMatchedCond = a.cond.MatchString(text)
+	// A cut line's prefix says nothing about its end; its record is cut at the
+	// limit anyway, which resets this.
+	a.lastMatchedCond = !truncated && a.cond.MatchString(text)
 }
 
 // overLimit reports whether the buffered record has hit MaxLines or MaxBytes, and

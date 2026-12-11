@@ -2047,3 +2047,71 @@ func TestMultilineTruncatedLineDoesNotTerminateHaltWith(t *testing.T) {
 		t.Error("the record after the drain is flagged")
 	}
 }
+
+// halt_before: a cut line whose kept prefix happens to match an end-anchored
+// condition is no record boundary - the full line went on past the match. It
+// must not close the buffered record and open one of its own; it joins the
+// buffered record, which the limit then cuts.
+func TestMultilineTruncatedLineDoesNotHaltBefore(t *testing.T) {
+	a := mustAggregator(t, FlingMultiline{
+		StartPattern:     `^REC`,
+		ConditionPattern: `x$`,
+		Mode:             multilineModeHaltBefore,
+		TimeoutMS:        1000,
+		MaxBytes:         16,
+	})
+
+	var events []aggregatedEvent
+	events = append(events, a.addLine(`REC 1`, baseTime, false)...)
+	events = append(events, a.addLine(`  aaaaaaaaaaaaax`, baseTime, true)...) // the full line went on
+	events = append(events, a.addLine(`  more`, baseTime, false)...)
+	events = append(events, a.addLine(`REC 2 x`, baseTime, false)...)
+	if event, ok := a.flush(); ok {
+		events = append(events, event)
+	}
+
+	assertTexts(t, events, []string{"REC 1\n  aaaaaaaaaaaaax", "  more", "REC 2 x"})
+	if !events[0].Truncated || !events[0].LineTruncated {
+		t.Errorf("record holding the cut line: %+v, want Truncated and LineTruncated", events[0])
+	}
+	if !events[1].Truncated {
+		t.Error("tail of the cut record is not flagged truncated")
+	}
+	if events[2].Truncated || events[2].LineTruncated {
+		t.Errorf("next record is flagged (%+v); it starts clean", events[2])
+	}
+}
+
+// continue_through: a cut line whose continuation marker was in the discarded
+// suffix is not evidence the record ended. It must not flush the buffered
+// record and ship itself as an orphan; it joins the record, which the limit
+// then cuts.
+func TestMultilineTruncatedLineDoesNotEndContinueThrough(t *testing.T) {
+	a := mustAggregator(t, FlingMultiline{
+		StartPattern:     `^START`,
+		ConditionPattern: `;$`,
+		Mode:             multilineModeContinueThrough,
+		TimeoutMS:        1000,
+		MaxBytes:         16,
+	})
+
+	var events []aggregatedEvent
+	events = append(events, a.addLine(`START;`, baseTime, false)...)
+	events = append(events, a.addLine(`  0123456789abcd`, baseTime, true)...) // its ";" was cut off
+	events = append(events, a.addLine(`  more;`, baseTime, false)...)
+	events = append(events, a.addLine(`START next`, baseTime, false)...)
+	if event, ok := a.flush(); ok {
+		events = append(events, event)
+	}
+
+	assertTexts(t, events, []string{"START;\n  0123456789abcd", "  more;", "START next"})
+	if !events[0].Truncated || !events[0].LineTruncated {
+		t.Errorf("record holding the cut line: %+v, want Truncated and LineTruncated", events[0])
+	}
+	if !events[1].Truncated {
+		t.Error("tail of the cut record is not flagged truncated")
+	}
+	if events[2].Truncated || events[2].LineTruncated {
+		t.Errorf("next record is flagged (%+v); it starts clean", events[2])
+	}
+}
