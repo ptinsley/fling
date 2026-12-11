@@ -1047,8 +1047,9 @@ func (r *fileRegistry) taken(info os.FileInfo) bool {
 }
 
 // globWatch - which paths a glob watcher has started tailers for, and which it
-// skipped because their file was taken. A skipped path is skipped only for the
-// file it had: once a different file is there, the path is considered afresh.
+// skipped because their file was taken. Whether a path is skipped is decided
+// by the registry on every scan; skipped only remembers which file it was last
+// skipped for, so the skip is logged once rather than every scan.
 type globWatch struct {
 	registry *fileRegistry
 	watched  map[string]bool
@@ -1080,14 +1081,16 @@ func (w *globWatch) newPaths(paths []string) []string {
 			// later at this name is picked up.
 			continue
 		}
-		if prev, ok := w.skipped[path]; ok && os.SameFile(prev, info) {
-			continue
-		}
+		// Asked afresh on every scan: the same inode is not the same verdict.
+		// An inode is recycled for new content, a shipped file is written to,
+		// a held file is let go.
 		if w.registry.taken(info) {
 			// A file rotated to a name the pattern also matches: the tailer
 			// that followed it is draining it, or already has.
+			if prev, ok := w.skipped[path]; !ok || !os.SameFile(prev, info) {
+				log.WithFields(log.Fields{"path": path}).Debug("Glob matched a file already being read under another name, skipping")
+			}
 			w.skipped[path] = info
-			log.WithFields(log.Fields{"path": path}).Debug("Glob matched a file already being read under another name, skipping")
 
 			continue
 		}

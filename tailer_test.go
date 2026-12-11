@@ -1904,3 +1904,27 @@ func TestTailerNoticesARotationWhileDiscardingALongLine(t *testing.T) {
 	writeFile(t, path, "new\n")
 	expectWhole(t, tl, "new")
 }
+
+// A skipped path is skipped only while the registry says its file is taken. The
+// same inode is not the same verdict: an inode is recycled for new content (ext4
+// does it routinely), and a held file can be let go without shipping. Each scan
+// asks the registry again.
+func TestGlobWatchAsksTheRegistryAgainForASkippedPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, "content\n")
+
+	registry := newFileRegistry()
+	f := registryFile(t, path)
+	if err := registry.claim(&tailer{}, f); err != nil {
+		t.Fatal(err)
+	}
+	watch := newGlobWatch(registry)
+	if got := watch.newPaths([]string{path}); len(got) != 0 {
+		t.Fatalf("scan started %q on a held file, want nothing", got)
+	}
+
+	registry.release(f)
+	if got := watch.newPaths([]string{path}); len(got) != 1 || got[0] != path {
+		t.Errorf("scan after the file was let go, unshipped, started %q, want [%s]", got, path)
+	}
+}
