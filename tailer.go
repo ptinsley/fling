@@ -916,10 +916,18 @@ func (t *tailer) closeAll() {
 // errFileTaken - the file belongs to another tailer of the group.
 var errFileTaken = errors.New("file is already being read under another name")
 
-// registryMaxShipped - how many shipped files a registry remembers. Each is a
-// few dozen bytes. It needs to cover the rotated files a glob still matches,
-// which logrotate's rotate count or an age-based cleanup keeps far below this.
-const registryMaxShipped = 4096
+// registryMaxShipped - how many shipped files a registry remembers. It must
+// cover every file the glob still matches: one forgotten while it does is read
+// again from the start if it is shifted to a new name. logrotate's rotate count
+// or an age-based cleanup normally keeps that far below this, so the bound is
+// only a backstop against unbounded growth. Each entry - a map slot, a list
+// element and the record - is roughly 100 bytes, so a registry at the bound
+// holds about 6.5 MiB.
+const registryMaxShipped = 65536
+
+// registryEvictWarnInterval - the least time between warnings that a registry
+// has forgotten shipped files.
+const registryEvictWarnInterval = time.Hour
 
 // fileRegistry - the files a group of tailers - one glob input's - holds open,
 // current and draining, and the files they have finished with. A pattern like
@@ -938,6 +946,13 @@ type fileRegistry struct {
 	shipped    map[fileID]*list.Element
 	order      *list.List
 	maxShipped int
+
+	// pattern - the glob the group follows, for logging.
+	pattern string
+	// lastEvictWarn, evictedSince - when forgetting shipped files was last
+	// warned of, and how many have been forgotten since.
+	lastEvictWarn time.Time
+	evictedSince  int
 }
 
 // heldFile - an open file and the tailer holding it.
@@ -1039,7 +1054,21 @@ func (r *fileRegistry) retire(f *followedFile, offset int64) {
 		oldest := r.order.Front()
 		r.order.Remove(oldest)
 		delete(r.shipped, oldest.Value.(shippedFile).id)
+		r.evicted()
 	}
+}
+
+// evicted notes that a shipped file was forgotten, warning at most once per
+// registryEvictWarnInterval. The caller holds mu.
+func (r *fileRegistry) evicted() {
+	r.evictedSince++
+	if !r.lastEvictWarn.IsZero() && time.Since(r.lastEvictWarn) < registryEvictWarnInterval {
+		return
+	}
+	log.WithFields(log.Fields{"path": r.pattern, "forgotten": r.evictedSince, "remembered": r.maxShipped}).
+		Warn("Forgot a shipped file to stay within the limit; if the glob still matches it and it is renamed, it will be read again from the start")
+	r.lastEvictWarn = time.Now()
+	r.evictedSince = 0
 }
 
 // shippedOffset reports the offset info's file was shipped to, if the group

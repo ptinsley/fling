@@ -50,6 +50,8 @@ once, by whichever of the glob's tails opened it first; when it turns up under a
 it is picked up from the offset already shipped, so a later append ships only the new lines
 and a touch ships nothing. The same file (by inode) smaller than that offset is taken for new
 content and read from the start; one that is larger is assumed to be the same file, grown.
+Each glob remembers up to 65,536 finished files (about 6.5 MiB); past that the oldest is
+forgotten, with a warning, and replays if it is renamed to another name the glob matches.
 
 Lines can still be lost in these cases:
 

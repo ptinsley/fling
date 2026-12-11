@@ -1712,15 +1712,24 @@ func TestFileRegistryRemembersShippedFiles(t *testing.T) {
 	}
 }
 
-// Shipped files are remembered up to a bound, oldest forgotten first.
+// Shipped files are remembered up to a bound, oldest forgotten first. A file
+// forgotten while a glob still matches it replays if it is shifted to a new
+// name, so the bound is generous and forgetting is logged - once, not per
+// file.
 func TestFileRegistryBoundsWhatItRemembers(t *testing.T) {
+	if registryMaxShipped < 65536 {
+		t.Errorf("registry remembers %d shipped files, want at least 65536", registryMaxShipped)
+	}
+
 	dir := t.TempDir()
 	registry := newFileRegistry()
+	registry.pattern = filepath.Join(dir, "app.log*")
+	logs := recordLogs(t, registry.pattern)
 	registry.maxShipped = 2
 	owner := &tailer{}
 
 	var paths []string
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		path := filepath.Join(dir, fmt.Sprintf("app.log.%d", i))
 		writeFile(t, path, "content\n")
 		paths = append(paths, path)
@@ -1731,13 +1740,18 @@ func TestFileRegistryBoundsWhatItRemembers(t *testing.T) {
 		registry.retire(f, statFile(t, path).Size())
 	}
 
-	if registry.taken(statFile(t, paths[0])) {
-		t.Error("the oldest shipped file is still remembered past the bound")
+	for _, path := range paths[:2] {
+		if registry.taken(statFile(t, path)) {
+			t.Errorf("%s, among the oldest, is still remembered past the bound", filepath.Base(path))
+		}
 	}
-	for _, path := range paths[1:] {
+	for _, path := range paths[2:] {
 		if !registry.taken(statFile(t, path)) {
 			t.Errorf("%s forgotten within the bound", filepath.Base(path))
 		}
+	}
+	if n := logs.count("Forgot a shipped file"); n != 1 {
+		t.Errorf("forgetting two shipped files logged %d times, want once", n)
 	}
 }
 

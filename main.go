@@ -892,6 +892,7 @@ func fileInGlobWatcher(file FlingInFile, outputs *router, life *lifecycle) {
 	// pattern also matches is read once, by whichever worker had it first,
 	// and not again under its new name - while it drains or after.
 	registry := newFileRegistry()
+	registry.pattern = globPattern
 	watch := newGlobWatch(registry)
 
 	for {
