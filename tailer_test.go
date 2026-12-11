@@ -885,11 +885,17 @@ func TestTailerFinishRetriesAReplacementItCannotOpen(t *testing.T) {
 	tl := startTestTailer(t, path, true)
 	expectLines(t, tl, "old-1")
 
+	// Unreadable before it is at the path: written and chmodded in place, the
+	// tailer could open it in between.
+	replacement := path + ".new"
+	writeFile(t, replacement, "new-1\n")
+	chmod(t, replacement, 0)
 	if err := os.Rename(path, path+".0"); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, path, "new-1\n")
-	chmod(t, path, 0)
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
 	logs.waitFor(t, "Couldn't open file to tail", 1)
 	tl.Finish()
 
