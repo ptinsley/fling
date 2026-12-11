@@ -45,6 +45,7 @@ const (
 	tailDrainWindow = 5 * time.Minute
 	// tailReadBatch - the most lines read from one file before moving to the
 	// next, so a busy file cannot starve the others or delay rotation checks.
+	// Each reader buffer of an over-cap line's discarded rest counts as one.
 	tailReadBatch = 500
 	// tailMaxLine - the default line cap: the most of one line delivered, and
 	// so the most of it ever held in memory. A longer line arrives once, as its
@@ -279,6 +280,15 @@ func (t *tailer) Finish() {
 	t.finishOnce.Do(func() { close(t.finish) })
 }
 
+func (t *tailer) stopped() bool {
+	select {
+	case <-t.stop:
+		return true
+	default:
+		return false
+	}
+}
+
 func (t *tailer) finishing() bool {
 	select {
 	case <-t.finish:
@@ -294,6 +304,11 @@ func (t *tailer) run() {
 	defer t.closeAll()
 
 	for {
+		// A pass that only read - discarding the rest of a long line, say -
+		// never reaches a send or a sleep, where Stop is otherwise seen.
+		if t.stopped() {
+			return
+		}
 		if !t.finishStarted && t.finishing() {
 			t.beginFinish()
 		}
@@ -729,8 +744,15 @@ func (t *tailer) read(f *followedFile) (res readResult, ok bool) {
 			if f.discarding {
 				// The rest of a truncated line: dropped unbuffered, until its
 				// newline ends it. EOF or an error is still handled below.
+				//
+				// Each chunk dropped counts toward the batch as a line would:
+				// a run of gigabytes with no newline is work, and must not hold
+				// this read - and with it Stop, the rotation schedule and every
+				// other file - until it ends. A batch is then at most
+				// tailReadBatch reader buffers, a few MiB.
 				f.discarding = !complete
 				if complete || errors.Is(err, bufio.ErrBufferFull) {
+					sent++
 					continue
 				}
 			} else {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1693,4 +1694,93 @@ func TestGlobWatchReconsidersASkippedPathWhenItsFileChanges(t *testing.T) {
 	if got := watch.newPaths([]string{path, path1}); len(got) != 1 || got[0] != path1 {
 		t.Errorf("scan after a new file appeared at app.log.1 started %q, want [%s]", got, path1)
 	}
+}
+
+// endlessRun is a reader producing one line that never ends: c, forever, no
+// newline - until quit closes, when it reports EOF so the goroutine reading it
+// can wind down at the end of the test.
+type endlessRun struct {
+	c    byte
+	quit <-chan struct{}
+}
+
+func (r endlessRun) Read(p []byte) (int, error) {
+	select {
+	case <-r.quit:
+		return 0, io.EOF
+	default:
+	}
+	for i := range p {
+		p[i] = r.c
+	}
+
+	return len(p), nil
+}
+
+// startDiscardingTailer starts a tailer, capped at 16 bytes, whose current file
+// is path but whose reader is an endless newline-less run: after the first 16
+// bytes ship truncated, everything is discarded, for as long as the test runs.
+// The file at path is made sparse and huge so the run never looks like a
+// truncation of it.
+func startDiscardingTailer(t *testing.T, path string) *tailer {
+	t.Helper()
+
+	writeFile(t, path, "")
+	if err := os.Truncate(path, 1<<40); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	quit := make(chan struct{})
+	tl := newTailerState(path, true, testPollInterval, testDrainWindow, nil)
+	tl.maxLine = 16
+	tl.current = &followedFile{file: file, info: info, reader: bufio.NewReader(endlessRun{'x', quit}), lastRead: time.Now()}
+	tl.nextSource = 1
+	tl.start()
+	t.Cleanup(func() {
+		close(quit)
+		tl.Stop()
+	})
+
+	expectRun(t, tl, 'x', 16, true)
+
+	return tl
+}
+
+// Discarding the rest of an over-cap line is work like any other: a run of
+// gigabytes with no newline must not hold the tailer in one read. Stop is
+// answered promptly while it discards.
+func TestTailerStopsPromptlyWhileDiscardingALongLine(t *testing.T) {
+	tl := startDiscardingTailer(t, filepath.Join(t.TempDir(), "app.log"))
+
+	stopped := make(chan struct{})
+	go func() {
+		tl.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(testLineTimeout):
+		t.Fatalf("Stop did not return within %s while the tailer was discarding a long line", testLineTimeout)
+	}
+}
+
+// ...and the path is still checked on schedule: a file rotated in while the
+// old one is mid-discard is opened and read.
+func TestTailerNoticesARotationWhileDiscardingALongLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	tl := startDiscardingTailer(t, path)
+
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "new\n")
+	expectWhole(t, tl, "new")
 }
