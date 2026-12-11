@@ -1006,13 +1006,18 @@ func fileIDOf(info os.FileInfo) (fileID, bool) {
 }
 
 // shippedFile - a file the group has shipped: its identity, and a hash of its
-// first length bytes. The inode alone is not enough - a filesystem recycles a
-// deleted file's inode number for new content - so a later file is this one
-// only if it also starts with the same bytes.
+// first length bytes, and its size when it was retired. The inode alone is not
+// enough - a filesystem recycles a deleted file's inode number for new content
+// - so a later file is this one only if it also starts with the same bytes and
+// is no smaller: a shipped file only grows. The size catches a recycled inode
+// whose new file starts with the same bytes - a log that writes a fixed header
+// - which the fingerprint alone cannot tell apart; such a file is almost
+// always still smaller than the shipped one when it is first checked.
 type shippedFile struct {
 	id     fileID
 	length int64
 	sum    [sha256.Size]byte
+	size   int64
 }
 
 // fingerprint hashes file's first n bytes, read through the descriptor
@@ -1037,11 +1042,12 @@ func (r *fileRegistry) fingerprint(file *os.File, n int64) (sum [sha256.Size]byt
 }
 
 // matches reports whether the open file described by info is this shipped
-// file: the same inode, at least as long as what was fingerprinted, starting
-// with the same bytes. A file too short to hold the fingerprint is not; a
-// fingerprint that cannot be read is neither verdict, and returns the error.
+// file: the same inode, at least as large as it was when retired and as what
+// was fingerprinted, starting with the same bytes. A file smaller than either
+// is not; a fingerprint that cannot be read is neither verdict, and returns
+// the error.
 func (r *fileRegistry) matches(s shippedFile, file *os.File, info os.FileInfo) (bool, error) {
-	if info.Size() < s.length {
+	if info.Size() < s.size || info.Size() < s.length {
 		return false, nil
 	}
 	sum, ok, err := r.fingerprint(file, s.length)
@@ -1157,7 +1163,7 @@ func (r *fileRegistry) retire(f *followedFile) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.forget(id)
-	r.shipped[id] = r.order.PushBack(shippedFile{id: id, length: length, sum: sum})
+	r.shipped[id] = r.order.PushBack(shippedFile{id: id, length: length, sum: sum, size: info.Size()})
 	for r.order.Len() > r.maxShipped {
 		oldest := r.order.Front()
 		r.order.Remove(oldest)

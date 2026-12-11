@@ -2430,3 +2430,85 @@ func TestTailerDoesNotReplayAShippedFileThroughAFingerprintReadError(t *testing.
 		t.Errorf("sibling followed the shipped file (%d times), want it left alone", n)
 	}
 }
+
+// fixedHeader is a header longer than fingerprintBytes, of the kind a log
+// writes at the top of every new file - a banner, CSV headers, W3C #Fields -
+// so a shipped file and a new file reusing its inode agree on everything the
+// fingerprint covers.
+var fixedHeader = "#Software: app 1.0\n#Fields: " + strings.Repeat("field ", fingerprintBytes/6) + "\n"
+
+// A recycled inode whose new file starts with the same bytes as the shipped
+// file - a fixed header - matches its fingerprint. It is still a new file if
+// it is smaller than the shipped file was when retired: a shipped file only
+// grows. Unchanged or appended to, the shipped file is still refused.
+func TestFileRegistryTakesASmallerFileWithTheSameStartAsNew(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	writeFile(t, path, fixedHeader+"old-1\nold-2\nold-3\n")
+
+	registry := newFileRegistry()
+	f := registryFile(t, path)
+	if err := registry.claim(&tailer{}, f); err != nil {
+		t.Fatal(err)
+	}
+	registry.retire(f)
+
+	if !registry.taken(path) {
+		t.Error("a shipped file left unchanged is not taken")
+	}
+	appendFile(t, path, "old-4\n")
+	if !registry.taken(path) {
+		t.Error("a shipped file appended to is not taken")
+	}
+
+	rewriteInPlace(t, path, fixedHeader+"new-1\n")
+	if registry.taken(path) {
+		t.Error("a smaller file with the shipped file's header at its inode is taken")
+	}
+	if err := registry.claim(&tailer{}, registryFile(t, path)); err != nil {
+		t.Errorf("claim on a smaller file with the shipped file's header: %v, want nil", err)
+	}
+	if n := shippedCount(registry); n != 0 {
+		t.Errorf("registry still remembers %d shipped files after the inode was claimed for new content", n)
+	}
+}
+
+// A filesystem recycles a freed inode number for the next file created, and a
+// log that writes a fixed header starts the new file with the same bytes as the
+// shipped one. APFS does not recycle inode numbers, so the test simulates
+// reuse by truncating the shipped file and rewriting it in place - same device
+// and inode, same header, less content. It is read in full. The shipped file
+// itself, unchanged or appended to, is still not tailed again (what is
+// appended is not shipped, a documented limit).
+func TestTailerReadsARecycledInodeWithTheSameHeaderInFull(t *testing.T) {
+	header := strings.Split(strings.TrimSuffix(fixedHeader, "\n"), "\n")
+	dir := t.TempDir()
+	path, path1 := filepath.Join(dir, "app.log"), filepath.Join(dir, "app.log.1")
+	writeFile(t, path, fixedHeader+"old-1\nold-2\nold-3\n")
+
+	registry := newFileRegistry()
+	main := startRegisteredTailer(path, true, testPollInterval, testShortDrainWindow, registry)
+	t.Cleanup(main.Stop)
+	old := expectLines(t, main, append(header, "old-1", "old-2", "old-3")...)[0].Source
+	if err := os.Rename(path, path1); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "")
+	expectEnd(t, main, old)
+
+	if got := finishedLines(t, registry, path1); len(got) != 0 {
+		t.Errorf("a sibling delivered %q from an unchanged shipped file, want nothing", got)
+	}
+	appendFile(t, path1, "old-4\n")
+	if got := finishedLines(t, registry, path1); len(got) != 0 {
+		t.Errorf("a sibling delivered %q from a shipped file appended to, want nothing", got)
+	}
+
+	rewriteInPlace(t, path1, fixedHeader+"new-1\n")
+	if got := newGlobWatch(registry).newPaths([]string{path1}); len(got) != 1 {
+		t.Errorf("glob watcher started %q on a recycled inode with the same header, want [%s]", got, path1)
+	}
+	want := append(header, "new-1")
+	if got := finishedLines(t, registry, path1); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("a sibling delivered %q from a recycled inode with the same header, want %q", got, want)
+	}
+}

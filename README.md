@@ -48,9 +48,10 @@ file's records separately. A file truncated in place (`copytruncate`) is read ag
 A glob such as `app.log*` matches every name a file is rotated through. Each file is read
 once, by whichever of the glob's tails opened it first, and once that tail has finished with
 it the glob never reads it again under any name. A glob recognises a file it shipped by its
-inode plus its first bytes (up to 1 KiB): a file with the same inode but different content at
-the start, as when the filesystem reuses a deleted file's inode number, is a new file and is
-read from the start. A file deleted before it was finished is not remembered. Each glob
+inode plus its first bytes (up to 1 KiB) and its size when it finished: a file with the same
+inode but different content at the start, or smaller than the shipped file was, as when the
+filesystem reuses a deleted file's inode number, is a new file and is read from the start. A
+file deleted before it was finished is not remembered. Each glob
 remembers up to 65,536 finished files (about 10 MiB); past that the oldest is forgotten, with
 a warning, and replays if it is renamed to another name the glob matches.
 
@@ -64,6 +65,10 @@ Lines can still be lost in these cases:
 - **Appends to a file a glob has already shipped.** Once a rotated file's drain has ended, lines
   appended to it are not shipped, even if logrotate later moves it to another name the glob
   matches: the glob does not tail a file it has shipped again.
+- **A recycled inode that looks like the shipped file.** If the filesystem gives a shipped
+  file's inode number to a new file that starts with the same bytes (a fixed header: a
+  banner, CSV headers, W3C `#Fields`) and is already at least as large as the shipped file
+  when the glob first checks it, it is mistaken for the shipped file and not read.
 - **Many rotations during a long output outage.** A rotated file stays open until it has
   been read to the end, and during an outage nothing is read. If enough rotations happen
   before outputs recover to exhaust fling's open-file limit, files rotated in after that
