@@ -1168,10 +1168,8 @@ type multilineAggregator struct {
 	// oversized line can equally be the tail of a record cut earlier.
 	oversized bool
 	// lineTruncated is set when the chunk being assembled holds a line the
-	// tailer cut at its cap; nextLineTruncated carries that fact from addLine
-	// to appendLine for the one line being added.
-	lineTruncated     bool
-	nextLineTruncated bool
+	// tailer cut at its cap.
+	lineTruncated bool
 	// draining is set when a limit cut a record short. The lines that follow are
 	// the tail of that record rather than records of their own, so they keep being
 	// assembled - into further chunks, each still flagged truncated - until a start
@@ -1244,20 +1242,22 @@ func newMultilineAggregator(config FlingMultiline) (*multilineAggregator, error)
 	}, nil
 }
 
-// add feeds one physical line in and returns whatever records that completed. A
-// single line can close the buffered record and open the next one, so more than
-// one event can come back at once.
-// addLine is add for a line that may have been cut at the tailer's cap. The
-// event that ends up holding it is flagged line_truncated; with the cap equal to
-// MaxBytes the line also meets the record limit, so the usual drain follows.
-func (a *multilineAggregator) addLine(text string, lineTime time.Time, truncated bool) []aggregatedEvent {
-	a.nextLineTruncated = truncated
-	defer func() { a.nextLineTruncated = false }()
-
-	return a.add(text, lineTime)
+// add feeds one whole physical line in; see addLine.
+func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedEvent {
+	return a.addLine(text, lineTime, false)
 }
 
-func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedEvent {
+// addLine feeds one physical line in and returns whatever records that
+// completed. A single line can close the buffered record and open the next one,
+// so more than one event can come back at once.
+//
+// truncated says the tailer cut the line at its cap. The event that ends up
+// holding it is flagged line_truncated. Its discarded end is unknown, so nothing
+// its prefix says about how the line ends is evidence: it never closes a record
+// by a condition match, and it always takes the limit path - with the cap equal
+// to MaxBytes it is at the record limit by construction - so the usual drain
+// carries the rest of the record.
+func (a *multilineAggregator) addLine(text string, lineTime time.Time, truncated bool) []aggregatedEvent {
 	events := make([]aggregatedEvent, 0, 2)
 
 	// halt_before ends the record *before* the matching line is consumed. That
@@ -1286,7 +1286,7 @@ func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedE
 	if len(a.buf) == 0 && !opensNext && !startsRecord && !a.draining {
 		// Either fling attached part-way through a record, or the pattern does not
 		// fit this content. Emit the line on its own - never drop it.
-		return append(events, aggregatedEvent{Text: text, Time: lineTime, Lines: 1})
+		return append(events, aggregatedEvent{Text: text, Time: lineTime, Lines: 1, LineTruncated: truncated})
 	}
 
 	if len(a.buf) == 0 && (startsRecord || opensNext) {
@@ -1294,12 +1294,13 @@ func (a *multilineAggregator) add(text string, lineTime time.Time) []aggregatedE
 		a.draining = false
 	}
 
-	a.appendLine(text, lineTime)
+	a.appendLine(text, lineTime, truncated)
 
 	// Evaluated first and short circuited, so a record closed by its own delimiter
-	// never consults the limits and never starts a drain.
-	closed := a.closesRecord(text)
-	limitFired := !closed && a.overLimit()
+	// never consults the limits and never starts a drain. A cut line closes
+	// nothing and always meets the limit.
+	closed := !truncated && a.closesRecord(text)
+	limitFired := !closed && a.overLimit(truncated)
 
 	if closed || limitFired {
 		events = append(events, a.take())
@@ -1354,8 +1355,8 @@ func (a *multilineAggregator) closesRecord(text string) bool {
 	}
 }
 
-func (a *multilineAggregator) appendLine(text string, lineTime time.Time) {
-	if a.nextLineTruncated {
+func (a *multilineAggregator) appendLine(text string, lineTime time.Time, truncated bool) {
+	if truncated {
 		a.lineTruncated = true
 	}
 
@@ -1374,8 +1375,12 @@ func (a *multilineAggregator) appendLine(text string, lineTime time.Time) {
 // overLimit reports whether the buffered record has hit MaxLines or MaxBytes, and
 // records which kind of limit fired. The caller starts the drain; doing it here
 // would flag the chunk being taken as the tail of itself.
-func (a *multilineAggregator) overLimit() bool {
-	if len(a.buf) < a.maxLines && a.bytes < a.maxBytes {
+//
+// lineCut says the line just added was cut at the tailer's cap. That cap is
+// MaxBytes, so such a line meets the byte limit anyway; it is forced here so the
+// rule does not hang on the two numbers agreeing.
+func (a *multilineAggregator) overLimit(lineCut bool) bool {
+	if !lineCut && len(a.buf) < a.maxLines && a.bytes < a.maxBytes {
 		return false
 	}
 

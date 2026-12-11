@@ -1920,3 +1920,112 @@ func TestValidateConfigLineCap(t *testing.T) {
 		})
 	}
 }
+
+// A cut line arriving with nothing buffered and no record to open is an orphan,
+// emitted on its own - and still a cut line. It must carry line_truncated, and on
+// an is_json input that flag is what keeps it from being parsed: its end is
+// missing, so parsing would fail and drop it. Exactly one event, raw and flagged.
+func TestMultilineOrphanTruncatedLineIsFlaggedAndNotParsed(t *testing.T) {
+	outputs, channel := truncationOutputs()
+	file := FlingInFile{
+		Path:    "/var/log/app.json",
+		IsJSON:  true,
+		Outputs: []string{"test"},
+		Multiline: &FlingMultiline{
+			StartPattern: `^\{"start"`,
+			Mode:         multilineModeHaltBefore,
+			TimeoutMS:    1000,
+			MaxBytes:     16,
+		},
+	}
+	aggregator := mustAggregator(t, *file.Multiline)
+
+	cut := `{"level":"info",` // exactly the cap, not a start line
+	dispatchLine(&tailLine{Text: cut, Time: time.Now(), Truncated: true}, aggregator, file, outputs)
+	if event, ok := aggregator.flush(); ok {
+		dispatchEvent(event, file, outputs)
+	}
+	events := drainEvents(channel)
+
+	if len(events) != 1 {
+		t.Fatalf("got %d events for a cut orphan line, want exactly 1: %v", len(events), events)
+	}
+	if events[0]["message"] != cut {
+		t.Errorf("message = %q, want the raw cut-off text %q", events[0]["message"], cut)
+	}
+	if !eventHasFlag(events[0], lineTruncatedFlag) {
+		t.Errorf("log.flags = %v, want %q", events[0]["log.flags"], lineTruncatedFlag)
+	}
+}
+
+// A cut line's discarded suffix is unknown, so what its prefix says about the
+// line's end decides nothing. With continue_past on a trailing backslash, a cut
+// line's prefix lacks the marker even when the full line had it; taking that as
+// the record's last line closed the record without the limit, and the rest of the
+// record shipped as unflagged orphans. A cut line is at the record limit by
+// construction, so the limit fires and the drain carries the rest.
+func TestMultilineTruncatedLineNeverClosesARecordByCondition(t *testing.T) {
+	a := mustAggregator(t, FlingMultiline{
+		StartPattern:     `^START`,
+		ConditionPattern: `\\$`,
+		Mode:             multilineModeContinuePast,
+		TimeoutMS:        1000,
+		MaxBytes:         16,
+	})
+
+	var events []aggregatedEvent
+	events = append(events, a.addLine(`START a \`, baseTime, false)...)
+	events = append(events, a.addLine(`  0123456789abcd`, baseTime, true)...) // its "\" was cut off
+	events = append(events, a.addLine(`  more \`, baseTime, false)...)
+	events = append(events, a.addLine(`  last`, baseTime, false)...)
+	events = append(events, a.addLine(`START next`, baseTime, false)...)
+	if event, ok := a.flush(); ok {
+		events = append(events, event)
+	}
+
+	assertTexts(t, events, []string{
+		"START a \\\n  0123456789abcd",
+		"  more \\\n  last",
+		"START next",
+	})
+	if !events[0].Truncated || !events[0].LineTruncated {
+		t.Errorf("record holding the cut line: Truncated=%v LineTruncated=%v, want both (the limit fired)",
+			events[0].Truncated, events[0].LineTruncated)
+	}
+	if !events[1].Truncated {
+		t.Error("rest of the cut record shipped unflagged; want it drained as truncated")
+	}
+	if events[2].Truncated || events[2].LineTruncated {
+		t.Errorf("next record is flagged (%+v); it starts clean", events[2])
+	}
+}
+
+// halt_with: a cut line whose prefix happens to match the terminator does not
+// close the record on that evidence - the limit fires instead, and the drain runs
+// to the next real terminator.
+func TestMultilineTruncatedLineDoesNotTerminateHaltWith(t *testing.T) {
+	a := mustAggregator(t, FlingMultiline{
+		StartPattern:     `^BEGIN`,
+		ConditionPattern: `END$`,
+		Mode:             multilineModeHaltWith,
+		TimeoutMS:        1000,
+		MaxBytes:         16,
+	})
+
+	var events []aggregatedEvent
+	events = append(events, a.addLine(`BEGIN`, baseTime, false)...)
+	events = append(events, a.addLine(`  abcdefghij END`, baseTime, true)...) // the full line went on
+	events = append(events, a.addLine(`  tail END`, baseTime, false)...)
+	events = append(events, a.addLine(`BEGIN next END`, baseTime, false)...)
+
+	assertTexts(t, events, []string{"BEGIN\n  abcdefghij END", "  tail END", "BEGIN next END"})
+	if !events[0].Truncated || !events[0].LineTruncated {
+		t.Errorf("cut record: %+v, want Truncated and LineTruncated", events[0])
+	}
+	if !events[1].Truncated {
+		t.Error("tail of the cut record is not flagged truncated")
+	}
+	if events[2].Truncated {
+		t.Error("the record after the drain is flagged")
+	}
+}
